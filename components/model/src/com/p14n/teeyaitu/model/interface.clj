@@ -1,5 +1,7 @@
 (ns com.p14n.teeyaitu.model.interface
   (:require [com.p14n.teeyaitu.model.core :as core]
+            [com.p14n.teeyaitu.model.metrics :as metrics]
+            [com.p14n.teeyaitu.model.persist :as persist]
             [com.p14n.teeyaitu.model.train :as train]))
 
 (def default-opts
@@ -24,8 +26,9 @@
 
 (defn train
   "panel (features dataset, or seq of row maps) + one walk-forward split + opts
-  {:keys :feature-cols :target :xgb-opts} -> {:keys :pipe-fn :ctx}, a fitted
-  metamorph.ml XGBoost pipeline. Pass features/model-feature-cols as
+  {:keys   :feature-cols :target :xgb-opts} -> {:keys :pipe-fn :ctx :model}, a fitted
+  metamorph.ml XGBoost pipeline plus the underlying model map (for
+  persistence and pipeline-free inference). Pass features/model-feature-cols as
   :feature-cols and :fwd-ret-1m / :fwd-ret-3m as :target. Only rows in the
   split's train months with every feature and a non-nil target are used."
   [panel split opts] (train/train panel split opts))
@@ -41,3 +44,35 @@
   :xgb-opts} -> concatenated out-of-sample predictions over every split's test
   window, ordered by :month then :ticker. Trains a fresh pipeline per split."
   [panel splits opts] (train/run-walk-forward panel splits opts))
+
+(defn metrics
+  "predictions (dataset or seq of {:month :prediction <target>} rows, e.g. from
+  run-walk-forward) + target column -> {:r2 :rmse :mae :mean-rank-ic :mean-ic
+  :rank-ic-by-month :n-rows :n-months}. R2/RMSE/MAE are pooled over every row
+  with a prediction and a realised target; :mean-rank-ic is the per-month
+  Spearman correlation between predicted and realised forward returns, averaged
+  across months — the primary metric for cross-sectional ranking. Months with
+  fewer than two usable rows carry no ranking signal and are excluded from the
+  IC means."
+  [preds target] (metrics/metrics preds target))
+
+(defn save-model!
+  "cfg + fitted (from train) + {:keys feature-cols target xgb-opts predictions
+  run-at} -> writes <data root>/models/<run-at>/ (run-at defaults to now) with
+  the booster bytes (model.xgb), run.edn (git sha, config, training opts) and
+  predictions.edn. Returns the run directory path. Mirrors
+  dev.research/save-run!."
+  [cfg fitted opts] (persist/save-model! cfg fitted opts))
+
+(defn load-model
+  "run directory (path from save-model!) -> {:keys model run predictions}.
+  The model's booster bytes load back byte-identically and the model is ready
+  for predict-with-model; :run holds the recorded git sha, config and opts."
+  [run-dir] (persist/load-model run-dir))
+
+(defn predict-with-model
+  "panel + one walk-forward split + model map (from train's :model or
+  load-model) + opts {:keys :feature-cols :target} -> the same shape as
+  predict, via metamorph.ml's predict directly on the model map. The inference
+  path for models loaded back from disk."
+  [panel split model opts] (train/predict-with-model panel split model opts))
