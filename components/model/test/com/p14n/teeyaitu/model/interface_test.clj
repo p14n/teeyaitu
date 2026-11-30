@@ -8,6 +8,10 @@
   "Months from a to b (positive when b is later)."
   [a b] (.until ^YearMonth a ^YearMonth b java.time.temporal.ChronoUnit/MONTHS))
 
+(defn almost
+  "True when actual matches expected to 1e-12 (doubles from hand-computed values)."
+  [expected actual] (< (Math/abs (- (double expected) (double actual))) 1e-12))
+
 (defn months-from
   "n consecutive YearMonths starting at start."
   [start n] (vec (for [i (range n)] (.plusMonths ^YearMonth start (long i)))))
@@ -204,3 +208,128 @@
         (is (contains? fitted :ctx))))
     (testing "missing opts keys are rejected"
       (is (thrown? Exception (model/train panel {} {}))))))
+
+;; --- Metrics -------------------------------------------------------------------------
+
+(require '[clojure.java.io :as io]
+         '[clojure.string :as str])
+
+(defn preds-ds
+  "Prediction rows -> dataset. Each pair is [prediction realised]; month must be
+  a YearMonth, all rows sharing it unless months are given per pair."
+  ([month pairs] (preds-ds month pairs :fwd-ret-1m))
+  ([month pairs target]
+   (ds/->dataset
+    (mapv (fn [[p r]] {:month month :ticker :t :prediction p target r}) pairs))))
+
+(defn months-preds-ds
+  "Like preds-ds but each pair is [month prediction realised]."
+  ([triples] (months-preds-ds triples :fwd-ret-1m))
+  ([triples target]
+   (ds/->dataset
+    (mapv (fn [[m p r]] {:month m :ticker :t :prediction p target r}) triples))))
+
+(deftest regression-metrics-hand-computed
+  (let [m0 (YearMonth/of 2000 1)]
+    (testing "perfect predictions score perfectly"
+      (let [m (model/metrics (preds-ds m0 [[1 1] [2 2] [3 3] [4 4]]) :fwd-ret-1m)]
+        (is (= 1.0 (:r2 m)))
+        (is (zero? (:rmse m)))
+        (is (zero? (:mae m)))))
+    (testing "a constant offset of +1"
+      (let [m (model/metrics (preds-ds m0 [[2 1] [3 2] [4 3]]) :fwd-ret-1m)]
+        (is (= 1.0 (:rmse m)))
+        (is (= 1.0 (:mae m)))
+        (is (= -0.5 (:r2 m))))) ;; SSres 3, SStot 2
+    (testing "a non-trivial case: realised [3 1 2] (mean 2), errors -2, 1, 1"
+      (let [m (model/metrics (preds-ds m0 [[1 3] [2 1] [3 2]]) :fwd-ret-1m)]
+        (is (almost (/ 4 3) (:mae m)))
+        (is (= (Math/sqrt 2) (:rmse m)))
+        (is (= -2.0 (:r2 m))))))) ;; SSres 6, SStot 2
+
+(deftest rank-ic-hand-computed
+  (let [m0 (YearMonth/of 2000 1)]
+    (testing "monotone but nonlinear predictions: Spearman 1, Pearson below it"
+      (let [m (model/metrics (preds-ds m0 [[1 1] [2 2] [3 3] [10 4]]) :fwd-ret-1m)]
+        (is (almost 1.0 (:mean-rank-ic m)))
+        (is (< (:mean-ic m) 1.0))))
+    (testing "ties get average ranks"
+      (let [m (model/metrics (preds-ds m0 [[1 1] [2 2] [2 3] [3 4]]) :fwd-ret-1m)
+            rho (double (/ 3 (Math/sqrt 10)))] ;; ranks [1 2.5 2.5 4] vs [1 2 3 4]
+        (is (almost rho (:mean-rank-ic m)))
+        (is (almost rho (get (:rank-ic-by-month m) m0)))))
+    (testing "per-month ICs are averaged across months"
+      (let [m1 (YearMonth/of 2000 1), m2 (YearMonth/of 2000 2), m3 (YearMonth/of 2000 3)
+            m  (model/metrics
+                (months-preds-ds [[m1 1 10] [m1 2 20]   ;; Spearman +1
+                                  [m2 1 20] [m2 2 10]    ;; Spearman -1
+                                  [m3 5 99]              ;; single row: no ranking signal
+                                  ])
+                :fwd-ret-1m)]
+        (is (zero? (:mean-rank-ic m)))
+        (is (= 2 (:n-months m)))
+        (is (= 5 (:n-rows m)))
+        (is (= {m1 1.0, m2 -1.0} (:rank-ic-by-month m)))))
+    (testing "rows without a realised target are dropped"
+      (let [m (model/metrics (preds-ds (YearMonth/of 2000 1) [[1 1] [2 2] [3 nil]]) :fwd-ret-1m)]
+        (is (= 2 (:n-rows m)))))))
+
+(deftest metrics-degenerate-inputs
+  (testing "no usable rows is an error, not a silent NaN"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"prediction"
+                          (model/metrics (preds-ds (YearMonth/of 2000 1) [[1 nil] [2 nil]]) :fwd-ret-1m))))
+  (testing "unknown target column is an error"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"prediction"
+                          (model/metrics (preds-ds (YearMonth/of 2000 1) [[1 1]]) :nope)))))
+
+;; --- Save/load round-trip ------------------------------------------------------------
+
+(defn delete-tree
+  "Recursively delete a file or directory, ignoring failures."
+  [f]
+  (when (.isDirectory ^java.io.File f)
+    (run! delete-tree (.listFiles ^java.io.File f)))
+  (io/delete-file f true))
+
+(deftest save-load-roundtrip
+  (let [root (io/file (System/getProperty "java.io.tmpdir")
+                      (str "teeyaitu-model-test-" (java.util.UUID/randomUUID)))
+        cfg  {:data {:root (.getPath root)}}
+        panel  (synthetic-panel 30 5)
+        months (sort (distinct (map :month panel)))
+        splits (model/walk-forward months {:train-months 12 :test-months 6 :purge-months 3 :label-horizon 3})
+        fitted (model/train panel (first splits) train-opts)
+        preds  (model/run-walk-forward panel splits train-opts)
+        dir    (model/save-model! cfg fitted (assoc train-opts
+                                                    :predictions preds
+                                                    :run-at "2026-11-26T22-00-00Z"))
+        loaded (model/load-model dir)]
+    (try
+      (testing "the run directory sits under <data root>/models/"
+        (is (= (.getPath (io/file root "models" "2026-11-26T22-00-00Z")) dir))
+        (is (.isFile (io/file dir "model.xgb")))
+        (is (.isFile (io/file dir "run.edn")))
+        (is (.isFile (io/file dir "predictions.edn"))))
+      (testing "run.edn records the git sha, config and training opts"
+        (let [run (:run loaded)]
+          (is (re-matches #"[0-9a-f]{40}" (str (:git/sha run))))
+          (is (= cfg (:config run)))
+          (is (= (:feature-cols train-opts) (:feature-cols run)))
+          (is (= (:target train-opts) (:target run)))
+          (is (= (:xgb-opts train-opts) (:xgb-opts run)))))
+      (testing "the loaded model reproduces the in-memory predictions exactly"
+        (let [live   (model/predict panel (first splits) fitted train-opts)
+              replay (model/predict-with-model panel (first splits) (:model loaded) train-opts)]
+          (is (= (ds/rows live :as-maps) (ds/rows replay :as-maps)))))
+      (testing "saved predictions load back row-identical"
+        (is (= (ds/rows preds :as-maps) (:predictions loaded))))
+      (testing "the booster bytes survive a second round-trip byte-identically"
+        (let [dir2 (model/save-model! cfg {:model (:model loaded)}
+                                      (assoc train-opts
+                                             :predictions preds
+                                             :run-at "2026-11-26T22-00-01Z"))
+              b1   (java.nio.file.Files/readAllBytes (.toPath (io/file dir "model.xgb")))
+              b2   (java.nio.file.Files/readAllBytes (.toPath (io/file dir2 "model.xgb")))]
+          (is (java.util.Arrays/equals ^bytes b1 ^bytes b2))))
+      (finally
+        (delete-tree root)))))
