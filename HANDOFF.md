@@ -1,31 +1,35 @@
 # Handoff: teeyaitu momentum signals
 
-Last updated 2026-10-31. The full design is *ML Momentum Trading System Implementation Guide*, saved in the claude.ai **Teeyai** project. This file covers where implementation stands.
+Last updated 2026-12-01. The full design is *ML Momentum Trading System Implementation Guide*, saved in the claude.ai **Teeyai** project. This file covers where implementation stands.
 
 ## What this is
-A Clojure Polylith workspace (top namespace `com.p14n.teeyaitu`) that ranks FTSE 100 shares by momentum each month. It backtests against a 12-minus-1 momentum baseline after spread-bet costs, and will later train an XGBoost model. It produces signals only and never places trades.
+A Clojure Polylith workspace (top namespace `com.p14n.teeyaitu`) that ranks FTSE 100 shares by momentum each month. It backtests against a 12-minus-1 momentum baseline after spread-bet costs, and trains an XGBoost model walk-forward. It produces signals only and never places trades.
 
 ## Status
 
 | Phase | State |
 | --- | --- |
-| 1. Research loop at the REPL | **Code written, not yet verified by a test run** |
-| 2. Model (walk-forward XGBoost) | Not started |
+| 1. Research loop at the REPL | **Done** — run record at `data/runs/2026-11-25T22-12-16.083904087Z.edn` |
+| 2. Model (walk-forward XGBoost) | **Done** — comparison run, model does not beat the baseline (see below) |
 | 3. Production path (IG, Lambdas, Step Functions) | Not started |
 
-Nothing from Phase 1 is committed yet: the new `components/`, `development/src/dev/`, and the changes to `deps.edn` and `readme.md` are uncommitted.
+## Phase 2 outcome (2026-12-01)
 
-The dependencies resolve on the Mac (tablecloth 7.029.2, parquet-hadoop 1.12.0, hadoop-common 3.3.0, hato, jsonista 0.3.8 are on the classpath in `.cpcache`). I don't have any test results yet.
+The model loop (`dev.research/model-scored-rows` + `model-report`) trains an XGBoost regression per walk-forward split (60-month train, 6-month test, 1-month purge, target `:fwd-ret-1m`) and joins the out-of-sample predictions back onto the feature panel as `:score`. `backtest/compare-strategies` then simulates the XGBoost-scored top quintile, the 12-1 momentum baseline and equal weight over the model's 246 out-of-sample months (2006-08 to 2026-07, 41 splits, 21,690 scored rows) with the same costs/SONIA/portfolio config as the Phase 1 baseline. Run record: `data/runs/2026-12-01T08-08-09.158905295Z.edn`.
+
+| Strategy (246 months, net of costs) | Annual return | Sharpe | Max drawdown | Monthly turnover |
+| --- | --- | --- | --- | --- |
+| 12-1 momentum baseline | 4.2% | **0.53** | 28.9% | 0.17 |
+| XGBoost top quintile | 1.5% | 0.22 | 30.5% | 0.32 |
+| Equal weight | 3.8% | 0.32 | 54.5% | 0.03 |
+
+The model's mean rank IC is 0.0055 (essentially no cross-sectional signal; R2 -0.016), it beats the baseline in only 42% of months, and the promotion gate rejects it (`:promote? false`: lower Sharpe and a larger drawdown). Over the full Phase 1 window the baseline made 3.2% p.a. with Sharpe 0.41. **Conclusion: the XGBoost model is not promoted; the 12-1 momentum baseline remains the reference strategy.** Obvious next experiments: 3-month target (`:fwd-ret-3m` is already wired through the model), rank-IC-aware feature work, and hyperparameter sweeps via `:model :xgb` in `config/defaults.edn`.
+
+Survivorship warning: the FTSE 100 membership list is as of 2025-12-07 and is not point-in-time, so all of these returns are overstated and must not be trusted as investable.
 
 ## Pick up here
-1. `clojure -M:poly check`, then `clojure -M:poly test :all`. Fix any failures. The likeliest trouble spots:
-   - Parquet read/write in `price-store` (column types for dates and instants, string versus keyword column names on read)
-   - `tc/rows ... :as-maps` and `tc/select-rows` with a predicate
-   - the tolerances in the backtest sanity tests
-2. Commit Phase 1.
-3. Download SONIA (Bank of England series `IUDSOIA`) as a CSV to `data/sonia/IUDSOIA.csv`.
-4. In `development/src/dev/research.clj`, run the `comment` block in order: `backfill!`, `feature-dataset`, `baseline-report`, `save-run!`. Accept the backfill only when the pence/pounds check passes for every ticker.
-5. Start Phase 2: a `model` component with walk-forward splits plus a purge gap, a metamorph.ml XGBoost pipeline, metrics, and a save/load round-trip test. Check the scicloj.ml.xgboost option keys in its docs rather than guessing.
+1. Phase 3: `signals-lambda`, `training-lambda`, Step Functions workflows (design in the guide), IG price splicing.
+2. Optional Phase 2 follow-ups above (3-month target, feature engineering, hyperparameters).
 
 ## Bricks
 
@@ -39,13 +43,15 @@ The dependencies resolve on the Mac (tablecloth 7.029.2, parquet-hadoop 1.12.0, 
 | features | `build`, `model-feature-cols` | Lags by calendar month, per-month percentile ranks, excess return versus the month's median; keeps `:vol-60d-raw` and `:mom-12-1-raw` |
 | costs | `trade-cost`, `funding-cost`, `parse-boe-csv`, `sonia-lookup` | Defaults: 10 bps spread, 5 bps slippage, 2.5% funding fee, 0.5% borrow |
 | backtest | `run`, `compare-strategies`, `metrics`, `promote?` | Long-only top quintile, inverse-vol weights, 15% target vol, 10% cap, staggered sleeves for horizon > 1 |
+| model | `walk-forward`, `train`, `predict`, `run-walk-forward`, `metrics`, `save-model!`, `load-model` | metamorph.ml XGBoost regression, walk-forward with purge gap, rank-IC metrics, booster persistence |
 
 There are no bases or projects yet. Those arrive in Phase 3: `signals-lambda`, `training-lambda`, `workflows`.
 
-## Tests written (not yet run)
+## Tests (green under `clojure -M:poly test :dev`)
 - **features:** shuffling future prices leaves features unchanged; no target columns in the feature list; ranks are computed per month
 - **panel:** shuffling future daily prices leaves daily stats unchanged
 - **backtest:** perfect foresight looks implausibly good; random scores match equal weight before costs; doubling the spread lowers returns by about traded notional times the extra spread; the gate; sleeves; caps
+- **model:** walk-forward split geometry and option validation; training/prediction through walk-forward for the 1m and 3m targets; regression and rank-IC metrics; save/load round-trip
 - **price-store:** pence/pounds check and Parquet round trip
 - **yahoo-client:** parsing
 - **costs:** formulas and SONIA CSV parsing

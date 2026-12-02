@@ -10,6 +10,7 @@
             [com.p14n.teeyaitu.config.interface :as config]
             [com.p14n.teeyaitu.costs.interface :as costs]
             [com.p14n.teeyaitu.features.interface :as features]
+            [com.p14n.teeyaitu.model.interface :as model]
             [com.p14n.teeyaitu.panel.interface :as panel]
             [com.p14n.teeyaitu.price-store.interface :as store]
             [com.p14n.teeyaitu.universe.interface :as universe]
@@ -53,6 +54,13 @@
     (features/build (panel/monthly-panel daily (:features cfg))
                     {:member? #(universe/member? membership %1 %2)})))
 
+(defn- run-record
+  [membership]
+  {:at (str (java.time.Instant/now))
+   :git-sha (git-sha)
+   :survivorship-biased? (universe/survivorship-biased? membership)
+   :membership (select-keys membership [:index :as-of :source])})
+
 (defn baseline-report
   "Baseline 12-1 momentum vs equal weight, net of costs, with a reproducibility record."
   [cfg membership feature-ds sonia]
@@ -62,20 +70,69 @@
                        {:costs    (:costs cfg)
                         :sonia    sonia
                         :warnings [(universe/survivorship-warning membership)]}))]
-    (assoc report :run {:at (str (java.time.Instant/now))
-                        :git-sha (git-sha)
-                        :survivorship-biased? (universe/survivorship-biased? membership)
-                        :membership (select-keys membership [:index :as-of :source])})))
+    (assoc report :run (run-record membership))))
+
+(defn panel-months
+  "Sorted distinct panel months (java.time.YearMonth) from the feature dataset."
+  [feature-ds]
+  (vec (sort (distinct (keep :month (tc/rows feature-ds :as-maps))))))
+
+(defn model-scored-rows
+  "Runs the walk-forward XGBoost over the panel and joins the out-of-sample
+  predictions back onto the feature rows as :score. Only the model's
+  out-of-sample months are kept, so every strategy in the comparison is
+  simulated over identical months."
+  [cfg feature-ds]
+  (let [{:keys [target walk-forward xgb]} (:model cfg)
+        splits (model/walk-forward (panel-months feature-ds) walk-forward)
+        preds  (model/run-walk-forward feature-ds splits
+                                       {:feature-cols features/model-feature-cols
+                                        :target target
+                                        :xgb-opts xgb})
+        score  (into {} (map (juxt (juxt :month :ticker) :prediction))
+                     (tc/rows preds :as-maps))
+        months (set (keep :month (tc/rows preds :as-maps)))]
+    {:rows   (->> (tc/rows feature-ds :as-maps)
+                  (filter #(months (:month %)))
+                  (mapv #(assoc % :score (get score [(:month %) (:ticker %)]))))
+     :splits splits
+     :preds  preds}))
+
+(defn model-report
+  "Three-way comparison over the model's out-of-sample months: XGBoost-scored
+  top quintile vs the 12-1 momentum baseline vs equal weight, net of costs, with
+  the same costs/SONIA/portfolio config as the baseline report. Also records the
+  walk-forward prediction metrics and the promotion gate outcome."
+  ([cfg membership feature-ds sonia]
+   (model-report cfg membership feature-ds sonia (model-scored-rows cfg feature-ds)))
+  ([cfg membership feature-ds sonia {:keys [rows splits preds]}]
+   (let [target  (get-in cfg [:model :target])
+         report  (backtest/compare-strategies
+                  rows
+                  (merge (:portfolio cfg)
+                         {:score-col :score
+                          :costs    (:costs cfg)
+                          :sonia    sonia
+                          :warnings [(universe/survivorship-warning membership)]}))
+         promote (backtest/promote? (get-in report [:model :overall])
+                                    (get-in report [:baseline :overall])
+                                    (get-in cfg [:gate :max-drawdown-multiple]))]
+     (assoc report
+            :model-metrics (model/metrics preds target)
+            :n-splits (count splits)
+            :promote? promote
+            :run (run-record membership)))))
 
 (defn save-run!
   "Writes a report (without the monthly series) under <root>/runs/ for reproducibility."
   [cfg report]
-  (let [f (io/file (get-in cfg [:data :root]) "runs" (str (str/replace (get-in report [:run :at]) ":" "-") ".edn"))]
+  (let [strip (fn [r k] (if (get r k) (update r k dissoc :monthly) r))
+        report (reduce strip report [:baseline :equal-weight :model])
+        ;; YearMonth map keys pprint as unreadable #object forms; keep the EDN round-trippable
+        report (update-in report [:model-metrics] dissoc :rank-ic-by-month)
+        f (io/file (get-in cfg [:data :root]) "runs" (str (str/replace (get-in report [:run :at]) ":" "-") ".edn"))]
     (io/make-parents f)
-    (spit f (with-out-str
-              (pp/pprint (-> report
-                             (update :baseline dissoc :monthly)
-                             (update :equal-weight dissoc :monthly)))))
+    (spit f (with-out-str (pp/pprint report)))
     (.getPath f)))
 
 (comment
@@ -96,4 +153,16 @@
   (:warnings report)
   (get-in report [:baseline :overall])
   (get-in report [:equal-weight :overall])
-  (save-run! cfg report))
+  (save-run! cfg report)
+
+  ;; 4. Walk-forward XGBoost vs baseline vs equal weight on the same months
+  (def scored (model-scored-rows cfg ds))
+  (:splits scored)
+  (def mreport (model-report cfg membership ds sonia scored))
+  (:warnings mreport)
+  (get-in mreport [:model :overall])
+  (get-in mreport [:baseline :overall])
+  (get-in mreport [:equal-weight :overall])
+  (:model-metrics mreport)
+  (:promote? mreport)
+  (save-run! cfg mreport))
