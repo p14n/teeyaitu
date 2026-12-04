@@ -65,12 +65,31 @@
       (if (zero? ssres) 1.0 ##-Inf)
       (- 1.0 (/ ssres sstot)))))
 
+(defn- quintile-spread
+  "One month's usable rows -> mean target of the top prediction quintile minus
+  the bottom one, or nil when the month holds fewer than five rows (quintiles
+  are undefined). Quintiles are position-based on the :prediction sort, so ties
+  fall where they fall in the stable sort."
+  [target rs]
+  (let [n (count rs)]
+    (when (>= n 5)
+      (let [q      (quot n 5)
+            sorted (sort-by :prediction rs)
+            bottom (take q sorted)
+            top    (take q (reverse sorted))]
+        (- (mean (mapv #(get % target) top))
+           (mean (mapv #(get % target) bottom)))))))
+
 (defn metrics
   "predictions (dataset or seq of {:month :prediction <target>}) + target
   column -> {:r2 :rmse :mae pooled over every usable row, :mean-rank-ic and
-  :mean-ic averaged per month, :rank-ic-by-month, :n-rows :n-months}. Rows
-  without a prediction or a realised target are dropped; months with fewer than
-  two usable rows carry no ranking signal and are left out of the IC means."
+  :mean-ic averaged per month, :rank-ic-by-month, :mean-quintile-spread,
+  :hit-rate, :quintile-spread-by-month, :n-rows :n-months :n-spread-months}.
+  Rows without a prediction or a realised target are dropped; months with fewer
+  than two usable rows carry no ranking signal and are left out of the IC means,
+  and months with fewer than five carry no quintiles and are left out of the
+  spread and hit rate. The target column is the measure of return (the realised
+  forward excess return in the design's terms)."
   [preds target]
   (let [usable (->> (rows preds)
                     (filterv #(and (some? (:prediction %)) (some? (get % target)))))]
@@ -86,13 +105,24 @@
                            (comp (remove (fn [[_ rs]] (< (count rs) 2)))
                                  (map (fn [[m rs]] [m {:rank-ic (rank-ic rs) :ic (ic rs)}])))
                            by-month)
-          rank-ics   (mapv :rank-ic (vals month-ics))
-          ics        (mapv :ic (vals month-ics))]
+           rank-ics   (mapv :rank-ic (vals month-ics))
+           ics        (mapv :ic (vals month-ics))
+           spreads    (into (sorted-map)
+                             (keep (fn [[m rs]]
+                                     (when-let [s (quintile-spread target rs)] [m s])))
+                             by-month)
+           spread-vals (vals spreads)]
       {:r2              (r2 realised predicted)
        :rmse            (rmse realised predicted)
        :mae             (mae realised predicted)
        :mean-rank-ic    (if (seq rank-ics) (mean rank-ics) ##NaN)
        :mean-ic         (if (seq ics) (mean ics) ##NaN)
        :rank-ic-by-month (into {} (map (juxt key (comp :rank-ic val))) month-ics)
+       :mean-quintile-spread (if (seq spread-vals) (mean spread-vals) ##NaN)
+       :hit-rate        (if (seq spread-vals)
+                          (/ (count (filter pos? spread-vals)) (count spread-vals))
+                          ##NaN)
+       :quintile-spread-by-month spreads
        :n-rows          (count usable)
-       :n-months        (count month-ics)})))
+       :n-months        (count month-ics)
+       :n-spread-months (count spreads)})))

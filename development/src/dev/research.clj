@@ -7,6 +7,7 @@
             [clojure.set :as set]
             [clojure.string :as str]
             [tablecloth.api :as tc]
+            [tech.v3.dataset :as ds]
             [com.p14n.teeyaitu.backtest.interface :as backtest]
             [com.p14n.teeyaitu.config.interface :as config]
             [com.p14n.teeyaitu.costs.interface :as costs]
@@ -88,18 +89,29 @@
   [cfg feature-ds]
   (let [{:keys [target model-type walk-forward xgb]} (:model cfg)
         splits (model/walk-forward (panel-months feature-ds) walk-forward)
-        preds  (model/run-walk-forward feature-ds splits
-                                       {:feature-cols features/model-feature-cols
-                                        :target target
-                                        :xgb-opts (assoc xgb :model-type (or model-type :xgboost/regression))})
+        opts   {:feature-cols features/model-feature-cols
+                :target target
+                :xgb-opts (assoc xgb :model-type (or model-type :xgboost/regression))}
+        ;; trains each split directly (rather than run-walk-forward) so the
+        ;; final split's fitted model is kept for the feature-importance report
+        fitted+preds (mapv (fn [split]
+                             (let [fitted (model/train feature-ds split opts)]
+                               {:fitted fitted
+                                :preds (model/predict feature-ds split fitted opts)}))
+                           splits)
+        preds  (if (empty? fitted+preds)
+                 (ds/->dataset {:month [] :ticker [] :prediction [] target []})
+                 (tc/order-by (ds/->dataset (mapcat #(tc/rows (:preds %) :as-maps) fitted+preds))
+                              [:month :ticker]))
         score  (into {} (map (juxt (juxt :month :ticker) :prediction))
                      (tc/rows preds :as-maps))
         months (set (keep :month (tc/rows preds :as-maps)))]
     {:rows   (->> (tc/rows feature-ds :as-maps)
                   (filter #(months (:month %)))
                   (mapv #(assoc % :score (get score [(:month %) (:ticker %)]))))
-     :splits splits
-     :preds  preds}))
+      :splits splits
+      :preds  preds
+      :fitted (-> fitted+preds last :fitted)}))
 
 (defn- scored-months
   "Sorted months of the rows a model-scored-rows result kept."
@@ -137,17 +149,18 @@
   walk-forward prediction metrics and the promotion gate outcome."
   ([cfg membership feature-ds sonia]
    (model-report cfg membership feature-ds sonia (model-scored-rows cfg feature-ds)))
-  ([cfg membership feature-ds sonia {:keys [rows splits preds]}]
-   (let [target  (get-in cfg [:model :target])
-         report  (variant-report cfg membership sonia rows)
-         promote (backtest/promote? (get-in report [:model :overall])
-                                    (get-in report [:baseline :overall])
-                                    (get-in cfg [:gate :max-drawdown-multiple]))]
-     (assoc report
-            :model-metrics (model/metrics preds target)
-            :n-splits (count splits)
-            :promote? promote
-            :run (run-record membership)))))
+  ([cfg membership feature-ds sonia {:keys [rows splits preds fitted]}]
+    (let [target  (get-in cfg [:model :target])
+          report  (variant-report cfg membership sonia rows)
+          promote (backtest/promote? (get-in report [:model :overall])
+                                     (get-in report [:baseline :overall])
+                                     (get-in cfg [:gate :max-drawdown-multiple]))]
+      (assoc report
+             :model-metrics (model/metrics preds target)
+             :feature-importance (when fitted (model/feature-importance fitted))
+             :n-splits (count splits)
+             :promote? promote
+             :run (run-record membership)))))
 
 (defn model-comparison-report
   "A/B: the design's classifier-first score (XGBoost :xgboost/classification on
@@ -219,13 +232,14 @@
      :run             (run-record membership)}))
 
 (defn- strip-rank-ics
-  "Recursively removes :rank-ic-by-month maps: their YearMonth keys pprint as
-  unreadable #object forms, which would break the EDN round-trip."
+  "Recursively removes the per-month YearMonth-keyed maps (:rank-ic-by-month,
+  :quintile-spread-by-month): their keys pprint as unreadable #object forms,
+  which would break the EDN round-trip."
   [x]
   (if (map? x)
-    (into {} (comp (remove #(= :rank-ic-by-month (key %)))
-                   (map (fn [[k v]] [k (strip-rank-ics v)])))
-          x)
+    (into {} (comp (remove #(#{:rank-ic-by-month :quintile-spread-by-month} (key %)))
+                    (map (fn [[k v]] [k (strip-rank-ics v)])))
+           x)
     x))
 
 (defn save-run!

@@ -53,20 +53,36 @@
 (defn metrics
   "predictions (dataset or seq of {:month :prediction <target>} rows, e.g. from
   run-walk-forward) + target column -> {:r2 :rmse :mae :mean-rank-ic :mean-ic
-  :rank-ic-by-month :n-rows :n-months}. R2/RMSE/MAE are pooled over every row
+  :rank-ic-by-month :mean-quintile-spread :hit-rate :quintile-spread-by-month
+  :n-rows :n-months :n-spread-months}. R2/RMSE/MAE are pooled over every row
   with a prediction and a realised target; :mean-rank-ic is the per-month
   Spearman correlation between predicted and realised forward returns, averaged
-  across months — the primary metric for cross-sectional ranking. Months with
-  fewer than two usable rows carry no ranking signal and are excluded from the
-  IC means."
+  across months — the primary metric for cross-sectional ranking;
+  :mean-quintile-spread is the per-month mean target of the top prediction
+  quintile minus the bottom one, averaged across months, and :hit-rate the
+  share of months with a positive spread (design §Evaluation per test year).
+  Months with fewer than two usable rows carry no ranking signal and are
+  excluded from the IC means; months with fewer than five carry no quintiles
+  and are excluded from the spread and hit rate."
   [preds target] (metrics/metrics preds target))
+
+(defn feature-importance
+  "fitted (from train, or a bare model map from load-model) + optional
+  dominant-threshold (default 0.5) -> XGBoost gain importance per feature:
+  {:gain {feature gain} :total-gain :dominant-feature :dominant-share
+  :dominant?}. :dominant? flags when one feature's gain share exceeds the
+  threshold (design §Evaluation per test year: 'flag if one feature
+  dominates')."
+  ([fitted-or-model] (train/feature-importance fitted-or-model))
+  ([fitted-or-model dominant-threshold] (train/feature-importance fitted-or-model dominant-threshold)))
 
 (defn save-model!
   "cfg + fitted (from train) + {:keys feature-cols target xgb-opts predictions
-  run-at} -> writes <data root>/models/<run-at>/ (run-at defaults to now) with
-  the booster bytes (model.xgb), run.edn (git sha, config, training opts) and
-  predictions.edn. Returns the run directory path. Mirrors
-  dev.research/save-run!."
+  run-at metrics split} -> writes <data root>/models/<yyyy-mm>/ (the month of
+  run-at, an Instant / instant string / YearMonth, defaulting to now) with the
+  booster bytes (model.xgb), run.edn (git sha, config, training opts, metrics,
+  train window, feature importance) and predictions.edn. Returns the run
+  directory path. Mirrors dev.research/save-run!."
   [cfg fitted opts] (persist/save-model! cfg fitted opts))
 
 (defn load-model

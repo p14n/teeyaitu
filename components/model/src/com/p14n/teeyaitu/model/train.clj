@@ -90,6 +90,31 @@
             v))
         (vals ctx)))
 
+(defn feature-importance
+  "fitted (from train, or a bare model map from load-model) -> XGBoost feature
+  importance by gain, via metamorph.ml's explain (which asks the booster for
+  its gain score per feature): {:gain {feature gain} :total-gain
+  :dominant-feature :dominant-share :dominant?}. :dominant? is true when one
+  feature's share of total gain exceeds the threshold (0.5 — the design's
+  'flag if one feature dominates'), in which case :dominant-feature and
+  :dominant-share name it."
+  ([fitted-or-model] (feature-importance fitted-or-model 0.5))
+  ([fitted-or-model dominant-threshold]
+   (let [model  (if (contains? fitted-or-model :model)
+                  (:model fitted-or-model) fitted-or-model)
+         explained (ml/explain model {:importance-type "gain"})
+         gains  (into {} (map (fn [r] [(:colname r) (double (:gain r))]))
+                     (tc/rows explained :as-maps))
+         total  (reduce + (vals gains))
+         top    (first (sort-by val > gains))
+         share  (when (pos? total) (/ (val top) total))
+         dominant (and share (> share dominant-threshold))]
+     {:gain gains
+      :total-gain total
+      :dominant-feature (when dominant (key top))
+      :dominant-share share
+      :dominant? (boolean dominant)})))
+
 (defn train
   "panel + one walk-forward split {:train-months [...]} + opts {:keys
   :feature-cols :target :xgb-opts} -> {:keys :pipe-fn :ctx :model}, a fitted
