@@ -8,7 +8,11 @@
     (is (= 10 (get-in cfg [:costs :spread-bps])))
     (is (nil? (get-in cfg [:ig :password])) "no credentials in config")
     (is (= :xgboost/regression (get-in cfg [:model :model-type]))
-        "regression is the default model type; :xgboost/classification is the variant")))
+         "regression is the default model type; :xgboost/classification is the variant")
+    (is (= :expanding (get-in cfg [:model :walk-forward :window-mode]))
+         "design §Walk-forward splits: the train window grows from the panel start")
+    (is (= 96 (get-in cfg [:model :walk-forward :min-history-months]))
+         "the design's first test year is at least 8 years (96 months) after the data starts")))
 
 (deftest overrides-win
   (is (= 20 (get-in (config/load-config {:costs {:spread-bps 20}}) [:costs :spread-bps])))

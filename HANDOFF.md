@@ -41,6 +41,24 @@ The design (§Model training) prefers a classifier on `:label-1m` scored by the 
 
 **Conclusion: the classifier-first recommendation does not beat the regression.** Their rank ICs against the realised forward return are identical to four decimal places (0.0055 both — essentially no cross-sectional signal); the classifier's higher turnover adds cost drag, so it nets slightly worse. Neither passes the promotion gate. The regression matches the 2026-12-01 run, confirming the comparison ran on the same footing.
 
+## Walk-forward window modes (2026-12-04)
+
+The design (§Walk-forward splits) specifies an expanding window: train on all months up to the split's train end, test on the following window, purge gap = target horizon, first test at least 8 years (96 months) after the data starts. `model/walk-forward` now takes `:window-mode` (`:rolling` default — the shipped fixed-size window — or `:expanding`) and `:min-history-months` (skips splits whose first test month falls earlier than that many months after the panel starts); both keep the purge-gap and no-overlap guarantees and are configured via `:model :walk-forward` in `config/defaults.edn`, which now carries the design values (`:window-mode :expanding`, `:min-history-months 96`). `dev.research/wf-mode-comparison-report` A/Bs the two modes over their shared out-of-sample months; both modes share the same anchors, step and test windows, so only the train windows differ. Run records: rolling `data/runs/2026-12-04T21-33-14.629841455Z.edn`, expanding `data/runs/2026-12-04T21-34-14.709377975Z.edn`, comparison `data/runs/2026-12-04T21-34-53.689224426Z.edn`.
+
+Over the 210 shared out-of-sample months (from 2009-02; the rolling run alone starts 2006-02, 246 months):
+
+| Model configuration (210 months, net of costs) | Annual return | Sharpe   | Max drawdown | Monthly turnover | Mean rank IC |
+| --------------------------------------------- | ------------- | -------- | ------------ | ---------------- | ------------ |
+| Expanding window, 96-month min history       | 3.6%          | **0.47** | 23.8%        | 0.36             | **0.0229**   |
+| Rolling 60-month window                      | 3.5%          | 0.46     | 20.4%        | 0.32             | 0.0076       |
+| 12-1 momentum baseline (same months)         | 6.3%          | 0.79   | 21.1%        | 0.18             | —            |
+| Equal weight (same months)                   | 8.4%          | 0.64   | 27.4%        | 0.03             | —            |
+
+**Conclusion: the expanding window is the better configuration, but neither beats the baseline.** Expanding edges rolling on Sharpe (0.47 vs 0.46) and annual return, and its mean rank IC is ~3x rolling's over identical months (0.0229 vs 0.0076) — more training history gives a materially better-ranked score — at the cost of slightly higher turnover and a larger drawdown. Both configurations still fail the promotion gate against the 12-1 baseline (`:promote? false` both). The expanding default in `defaults.edn` therefore follows the design and the evidence.
+
+Survivorship warning: the FTSE 100 membership list is as of 2025-12-07 and is not point-in-time, so all of these returns are overstated and must not be trusted as investable.
+
+
 ## Pick up here
 
 1. Phase 3: `signals-lambda`, `training-lambda`, Step Functions workflows (design in the guide), IG price splicing.
@@ -58,7 +76,7 @@ The design (§Model training) prefers a classifier on `:label-1m` scored by the 
 | features     | `build`, `model-feature-cols`                                                                  | Lags by calendar month, per-month percentile ranks, excess return versus the month's median; keeps `:vol-60d-raw` and `:mom-12-1-raw` |
 | costs        | `trade-cost`, `funding-cost`, `parse-boe-csv`, `sonia-lookup`                                  | Defaults: 10 bps spread, 5 bps slippage, 2.5% funding fee, 0.5% borrow                                                                |
 | backtest     | `run`, `compare-strategies`, `metrics`, `promote?`                                             | Long-only top quintile, inverse-vol weights, 15% target vol, 10% cap, staggered sleeves for horizon > 1                               |
-| model        | `walk-forward`, `train`, `predict`, `run-walk-forward`, `metrics`, `save-model!`, `load-model` | metamorph.ml XGBoost regression, walk-forward with purge gap, rank-IC metrics, booster persistence                                    |
+| model        | `walk-forward`, `train`, `predict`, `run-walk-forward`, `metrics`, `save-model!`, `load-model` | metamorph.ml XGBoost regression, walk-forward with purge gap (rolling or expanding window modes, optional minimum history), rank-IC metrics, booster persistence                                    |
 
 There are no bases or projects yet. Those arrive in Phase 3: `signals-lambda`, `training-lambda`, `workflows`.
 
@@ -67,7 +85,7 @@ There are no bases or projects yet. Those arrive in Phase 3: `signals-lambda`, `
 - **features:** shuffling future prices leaves features unchanged; no target columns in the feature list; ranks are computed per month
 - **panel:** shuffling future daily prices leaves daily stats unchanged
 - **backtest:** perfect foresight looks implausibly good; random scores match equal weight before costs; doubling the spread lowers returns by about traded notional times the extra spread; the gate; sleeves; caps
-- **model:** walk-forward split geometry and option validation; training/prediction through walk-forward for the 1m and 3m targets; regression and rank-IC metrics; save/load round-trip
+- **model:** walk-forward split geometry and option validation (purge-gap and no-overlap invariants in both window modes, minimum-history delay); training/prediction through walk-forward for the 1m and 3m targets; regression and rank-IC metrics; save/load round-trip
 - **price-store:** pence/pounds check and Parquet round trip
 - **yahoo-client:** parsing
 - **costs:** formulas and SONIA CSV parsing

@@ -11,10 +11,15 @@
 
 (defn walk-forward
   "Sorted panel months + opts {:train-months :test-months :step-months
-  :purge-months :label-horizon} -> vector of {:train-months [...]
-  :test-months [...]}. The purge gap (default: the label horizon) guarantees no
-  training month's forward-return label window overlaps a test month. Too few
-  months for one full split returns an empty vector."
+  :purge-months :label-horizon :window-mode :min-history-months} -> vector of
+  {:train-months [...] :test-months [...]}. The purge gap (default: the label
+  horizon) guarantees no training month's forward-return label window overlaps
+  a test month in either window mode. :window-mode :rolling (default) slides a
+  fixed-size train window; :expanding (design §Walk-forward splits) grows each
+  train window from the panel start. :min-history-months (optional positive
+  integer) skips splits whose first test month falls earlier than that many
+  months after the panel starts (the design's 96 = first test at least 8 years
+  in). Too few months for one full split returns an empty vector."
   ([months] (core/walk-forward months))
   ([months opts] (core/walk-forward months opts)))
 
