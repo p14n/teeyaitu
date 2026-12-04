@@ -187,7 +187,7 @@
           months (sort (distinct (map :month panel)))
           splits (model/walk-forward months {:train-months 12 :test-months 6 :purge-months 3 :label-horizon 3})
           preds  (model/run-walk-forward panel splits
-                                       (assoc train-opts :target :fwd-ret-3m))]
+                                         (assoc train-opts :target :fwd-ret-3m))]
       (is (= [:month :ticker :prediction :fwd-ret-3m] (vec (ds/column-names preds))))
       (is (true? (every? #(and (double? %) (Double/isFinite ^double %))
                          (ds/column preds :prediction))))
@@ -209,10 +209,71 @@
     (testing "missing opts keys are rejected"
       (is (thrown? Exception (model/train panel {} {}))))))
 
+;; --- XGBoost classification (the design's classifier-first variant) -------------------
+
+(defn classifier-panel
+  "synthetic-panel plus a 0/1 :label-1m: class 1 when f1 crosses 0.3. A
+  deterministic, sign-stable function of the features so both classes appear
+  in every walk-forward window and the label is learnable."
+  [n-months n-tickers]
+  (mapv #(assoc % :label-1m (long (if (> (:f1 %) 0.3) 1 0)))
+        (synthetic-panel n-months n-tickers)))
+
+(def clf-opts
+  {:feature-cols [:f1 :f2]
+   :target       :label-1m
+   :xgb-opts     {:model-type :xgboost/classification :round 40 :eta 0.2 :max-depth 3}})
+
+(deftest xgboost-classification-smoke
+  (let [panel  (classifier-panel 30 5)
+        months (sort (distinct (map :month panel)))
+        splits (model/walk-forward months {:train-months 12 :test-months 6 :purge-months 3 :label-horizon 3})
+        preds  (model/run-walk-forward panel splits clf-opts)]
+    (testing "one row per ticker per test month, the label kept for metrics"
+      (is (= (* 5 (count (mapcat :test-months splits)))
+             (ds/row-count preds)))
+      (is (= [:month :ticker :prediction :label-1m] (vec (ds/column-names preds)))))
+    (testing "the score is a probability of class 1: within [0,1] and non-constant"
+      (is (true? (every? #(and (double? %) (Double/isFinite ^double %))
+                         (ds/column preds :prediction))))
+      (is (true? (every? #(<= 0.0 % 1.0) (ds/column preds :prediction))))
+      (is (< 1 (count (distinct (ds/column preds :prediction))))))
+    (testing "rows are ordered by month then ticker"
+      (is (= (sort-by (juxt :month :ticker) (ds/rows preds :as-maps))
+             (ds/rows preds :as-maps))))))
+
+(deftest xgboost-classification-learns-label
+  (testing "on a learnable label, P(class 1) separates the realised classes"
+    (let [panel  (classifier-panel 30 5)
+          months (sort (distinct (map :month panel)))
+          splits (model/walk-forward months {:train-months 12 :test-months 6 :purge-months 3 :label-horizon 3})
+          preds  (remove #(nil? (:label-1m %)) (ds/rows (model/run-walk-forward panel splits clf-opts) :as-maps))
+          mean   (fn [rs] (/ (transduce (map :prediction) + 0.0 rs) (count rs)))
+          p0     (mean (remove #(pos? (:label-1m %)) preds))
+          p1     (mean (filter #(pos? (:label-1m %)) preds))]
+      (is (< p0 (- p1 0.2)) (str "class-1 mean should exceed class-0 by 0.2+: " [p0 p1])))))
+
+(deftest xgboost-classification-replay
+  (testing "the pipeline path and the pipeline-free (persisted-model) path agree"
+    (let [panel  (classifier-panel 30 5)
+          months (sort (distinct (map :month panel)))
+          splits (model/walk-forward months {:train-months 12 :test-months 6 :purge-months 3 :label-horizon 3})
+          fitted (model/train panel (first splits) clf-opts)
+          live   (model/predict panel (first splits) fitted clf-opts)
+          replay (model/predict-with-model panel (first splits) (:model fitted) clf-opts)]
+      (is (= (ds/rows live :as-maps) (ds/rows replay :as-maps))))))
+
+(deftest xgboost-classification-rejects-non-binary-target
+  (let [panel  (classifier-panel 30 5)
+        months (sort (distinct (map :month panel)))
+        splits (model/walk-forward months {:train-months 12 :test-months 6 :purge-months 3 :label-horizon 3})]
+    (testing "a continuous target is rejected before training, not mis-trained"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"binary"
+                            (model/train panel (first splits) (assoc clf-opts :target :fwd-ret-1m)))))))
+
 ;; --- Metrics -------------------------------------------------------------------------
 
-(require '[clojure.java.io :as io]
-         '[clojure.string :as str])
+(require '[clojure.java.io :as io])
 
 (defn preds-ds
   "Prediction rows -> dataset. Each pair is [prediction realised]; month must be
