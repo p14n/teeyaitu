@@ -145,5 +145,76 @@
       (is (not (contains? (:model-metrics back) :rank-ic-by-month)))
       (is (= (:promote? rep) (:promote? back)))
       (is (= (get-in rep [:model :overall :annual-return])
-             (get-in back [:model :overall :annual-return])))
+              (get-in back [:model :overall :annual-return])))
       (is (contains? (:run back) :git-sha)))))
+
+;; --- Walk-forward window modes (design §Walk-forward splits) -------------------------
+
+(defn month-idx
+  "Months from the synthetic panel's first month (2000-01)."
+  [m] (.until ^YearMonth (YearMonth/of 2000 1) ^YearMonth m java.time.temporal.ChronoUnit/MONTHS))
+
+(deftest window-mode-flows-through-model-scored-rows
+  (testing ":expanding honours :min-history-months and grows the train window"
+    (let [cfg (assoc-in small-cfg [:model :walk-forward :min-history-months] 33)
+          ds  (synth-panel 48 5)
+          exp (r/model-scored-rows (assoc-in cfg [:model :walk-forward :window-mode] :expanding) ds)]
+      (is (= 1 (count (:splits exp)))
+          "the too-early anchor is skipped, the last is an incomplete test")
+      (is (true? (every? #(<= 33 (month-idx %)) (mapcat :test-months (:splits exp)))))
+      (let [train (first (:splits exp))]
+        (is (zero? (month-idx (first (:train-months train))))
+            "the expanding train window starts at the panel start")
+        (is (<= 30 (count (:train-months train)))
+            "the first honoured split trains on at least :train-months"))))
+  (testing ":rolling slides a fixed-size train window and the minimum history drops out"
+    (let [ds   (synth-panel 48 5)
+          cfg  (assoc-in small-cfg [:model :walk-forward :min-history-months] 33)
+          roll (r/model-scored-rows (-> cfg
+                                        (assoc-in [:model :walk-forward :window-mode] :rolling)
+                                        (assoc-in [:model :walk-forward :min-history-months] nil))
+                                    ds)
+          base (r/model-scored-rows small-cfg ds)
+          exp  (r/model-scored-rows (assoc-in small-cfg
+                                              [:model :walk-forward :window-mode] :expanding) ds)]
+      (is (= 2 (count (:splits roll)))
+          "no minimum history, so no anchor is skipped")
+      (is (= 30 (count (:train-months (first (:splits roll)))))
+          "the rolling train window stays fixed-size")
+      (is (= (count (:splits base)) (count (:splits exp)))
+          "same anchors and step, so both modes test the same months"))))
+
+(deftest wf-mode-comparison-report-shape
+  (let [rep (r/wf-mode-comparison-report small-cfg fake-membership (synth-panel 48 5) fake-sonia)]
+    (testing "both configurations over identical months plus baseline and equal weight"
+      (is (= #{:expanding :rolling :baseline :equal-weight}
+             (-> (select-keys rep [:expanding :rolling :baseline :equal-weight]) keys set)))
+      (let [n (get-in rep [:baseline :overall :months])]
+        (is (pos? n))
+        (is (= n (get-in rep [:expanding :overall :months])
+              (get-in rep [:rolling :overall :months])
+              (get-in rep [:equal-weight :overall :months])))))
+    (testing "rank IC, split counts and the gate per configuration"
+      (is (= #{:expanding :rolling} (-> (select-keys (:model-metrics rep) [:expanding :rolling]) keys set)))
+      (is (= #{:expanding :rolling} (-> (select-keys (:rank-ic-fwd-ret rep) [:expanding :rolling]) keys set)))
+      (is (= #{:expanding :rolling} (-> (select-keys (:promote? rep) [:expanding :rolling]) keys set)))
+      (is (= {:expanding true :rolling true} (update-vals (:promote? rep) boolean?)))
+      (is (= #{:expanding :rolling} (-> (select-keys (:n-splits rep) [:expanding :rolling]) keys set)))
+      (is (pos? (:n-months rep)))
+      (is (contains? (:run rep) :git-sha)))))
+
+(deftest save-run-strips-wf-mode-comparison
+  (let [rep  (r/wf-mode-comparison-report small-cfg fake-membership (synth-panel 48 5) fake-sonia)
+        tmp  (str "/tmp/qa-save-wf-" (System/nanoTime))
+        path (r/save-run! (assoc-in small-cfg [:data :root] tmp) rep)
+        back (edn/read-string (slurp path))]
+    (testing "monthly series and per-month ICs are stripped, the rest round-trips"
+      (is (nil? (some :monthly [(get back :expanding) (get back :rolling)
+                                (get back :baseline) (get back :equal-weight)])))
+      (is (true? (every? #(not (contains? % :rank-ic-by-month))
+                         (concat (vals (:model-metrics back)) (vals (:rank-ic-fwd-ret back)))))
+          "no YearMonth-keyed IC maps anywhere in the record")
+      (is (= (get-in rep [:expanding :overall :annual-return])
+              (get-in back [:expanding :overall :annual-return])))
+      (is (= (update-vals (:promote? rep) boolean)
+             (update-vals (:promote? back) boolean))))))

@@ -88,6 +88,87 @@
       (is (= 3 (count sps)))
       (is (= (months-from (YearMonth/of 2001 4) 3) (:test-months (first sps)))))))
 
+;; --- Window mode and minimum history (design §Walk-forward splits) --------------------
+
+(deftest expanding-window-geometry
+  (let [ms  (months 24)
+        sps (model/walk-forward ms (assoc small :window-mode :expanding))]
+    (testing "train windows grow from the panel start, tests advance as in rolling mode"
+      (is (= 3 (count sps)))
+      (is (= (months 12) (:train-months (first sps))))
+      (is (= (months 15) (:train-months (second sps))))
+      (is (= (months 18) (:train-months (last sps))))
+      (is (= (mapv :test-months (model/walk-forward ms small))
+             (mapv :test-months sps))
+          "the same anchors and step as :rolling, so only the train windows differ"))
+    (testing "the default is the shipped fixed-size rolling window"
+      (is (= (model/walk-forward ms small)
+             (model/walk-forward ms (assoc small :window-mode :rolling)))))))
+
+(defn assert-no-train-test-overlap
+  "The shared invariants of every walk-forward split, in either window mode."
+  [sps opts]
+  (doseq [{:keys [train-months test-months]} sps]
+    (testing "no train month's label window touches a test month"
+      (doseq [t train-months
+              h (range 1 (inc (:label-horizon opts)))
+              m test-months]
+        (is (neg? (.compareTo (.plusMonths t (long h)) m))
+            (str "label of " t " (+" h "m) leaks into test month " m))))
+    (testing "the gap is exactly the purge width between train end and test start"
+      (is (zero? (- (dist (last train-months) (first test-months))
+                    (:purge-months opts)
+                    1))))
+    (testing "months within each split are ascending and train precedes test"
+      (is (= train-months (sort train-months)))
+      (is (= test-months (sort test-months)))
+      (is (every? #(pos? (dist % (first test-months))) train-months))))
+  (testing "test windows never overlap and cover their months exactly once"
+    (let [tested (mapcat :test-months sps)]
+      (is (= (count tested) (count (distinct tested))))
+      (is (= tested (sort tested))))))
+
+(deftest overlap-invariants-both-modes
+  (let [opts {:train-months 12 :test-months 3 :step-months 6
+              :purge-months 3 :label-horizon 3}]
+    (testing ":rolling keeps the purge gap and no-overlap guarantees"
+      (assert-no-train-test-overlap (model/walk-forward (months 40) opts) opts))
+    (testing ":expanding keeps the same guarantees over growing train windows"
+      (assert-no-train-test-overlap (model/walk-forward (months 40)
+                                                        (assoc opts :window-mode :expanding))
+                                   opts))))
+
+(deftest min-history-months-delays-first-split
+  (testing "without a minimum, the first test month is 16 months after the start"
+    (is (= (YearMonth/of 2001 4)
+           (first (:test-months (first (model/walk-forward (months 30) small)))))))
+  (testing ":min-history-months pushes the first split's test start back to honour it"
+    (let [sps (model/walk-forward (months 30) (assoc small :min-history-months 17))]
+      (is (= (YearMonth/of 2001 7) (first (:test-months (first sps)))))
+      (is (every? #(<= 17 (dist (YearMonth/of 2000 1) %))
+                  (mapcat :test-months sps)))))
+  (testing ":expanding honours the minimum with a longer first train window"
+    (let [sps (model/walk-forward (months 30)
+                                  (assoc small :window-mode :expanding :min-history-months 17))]
+      (is (= 15 (count (:train-months (first sps)))))
+      (is (= (months 15) (:train-months (first sps))))
+      (is (= (YearMonth/of 2001 7) (first (:test-months (first sps)))))))
+  (testing "a minimum larger than the panel yields no splits"
+    (is (= [] (model/walk-forward (months 30) (assoc small :min-history-months 40))))))
+
+(deftest window-mode-and-min-history-validation
+  (testing "an unknown window mode is rejected"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #":window-mode"
+                          (model/walk-forward (months 24) (assoc small :window-mode :sliding))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #":window-mode"
+                          (model/walk-forward (months 24) (assoc small :window-mode "expanding")))))
+  (testing "non-positive or fractional minimum history is rejected, nil is allowed"
+    (doseq [bad [0 -1 12.5 "96"]]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #":min-history-months"
+                            (model/walk-forward (months 24) (assoc small :min-history-months bad)))))
+    (is (= 3 (count (model/walk-forward (months 24) (assoc small :min-history-months nil)))))))
+
+
 (deftest degenerate-inputs
   (testing "no months -> no splits"
     (is (= [] (model/walk-forward [] small))))

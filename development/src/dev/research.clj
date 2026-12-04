@@ -183,6 +183,41 @@
      :n-months       (count shared)
      :run            (run-record membership)}))
 
+(defn wf-mode-comparison-report
+  "A/B: the design's expanding walk-forward window (§Walk-forward splits —
+  train on all months up to each split's train end, :min-history-months from
+  :model :walk-forward delaying the first test) vs the shipped fixed-size
+  rolling window (:window-mode :rolling, no minimum history), over the months
+  both configurations score out-of-sample — identical months, costs, SONIA and
+  portfolio config for the model legs, the 12-1 baseline and equal weight.
+  Records each configuration's rank IC (own target and vs :fwd-ret-1m), split
+  count and the promotion gate outcome."
+  [cfg membership feature-ds sonia]
+  (let [exp-cfg  (assoc-in cfg [:model :walk-forward :window-mode] :expanding)
+        roll-cfg (-> cfg
+                     (assoc-in [:model :walk-forward :window-mode] :rolling)
+                     (assoc-in [:model :walk-forward :min-history-months] nil))
+        exp      (model-scored-rows exp-cfg feature-ds)
+        roll     (model-scored-rows roll-cfg feature-ds)
+        shared   (set/intersection (set (scored-months exp)) (set (scored-months roll)))
+        gate     (get-in cfg [:gate :max-drawdown-multiple])
+        exp-rep  (variant-report cfg membership sonia (restrict-to-months (:rows exp) shared))
+        roll-rep (variant-report cfg membership sonia (restrict-to-months (:rows roll) shared))
+        baseline (get-in roll-rep [:baseline :overall])]
+    {:expanding       (:model exp-rep)
+     :rolling         (:model roll-rep)
+     :baseline        (:baseline roll-rep)
+     :equal-weight    (:equal-weight roll-rep)
+     :model-metrics   {:expanding (model/metrics (:preds exp) (get-in cfg [:model :target]))
+                       :rolling   (model/metrics (:preds roll) (get-in cfg [:model :target]))}
+     :rank-ic-fwd-ret {:expanding (metrics-vs-fwd-ret (restrict-to-months (:rows exp) shared))
+                       :rolling   (metrics-vs-fwd-ret (restrict-to-months (:rows roll) shared))}
+     :promote?        {:expanding (backtest/promote? (get-in exp-rep [:model :overall]) baseline gate)
+                       :rolling   (backtest/promote? (get-in roll-rep [:model :overall]) baseline gate)}
+     :n-splits        {:expanding (count (:splits exp)) :rolling (count (:splits roll))}
+     :n-months        (count shared)
+     :run             (run-record membership)}))
+
 (defn- strip-rank-ics
   "Recursively removes :rank-ic-by-month maps: their YearMonth keys pprint as
   unreadable #object forms, which would break the EDN round-trip."
@@ -197,7 +232,8 @@
   "Writes a report (without the monthly series) under <root>/runs/ for reproducibility."
   [cfg report]
   (let [strip (fn [r k] (if (get r k) (update r k dissoc :monthly) r))
-        report (reduce strip report [:baseline :equal-weight :model :classifier :regression])
+        report (reduce strip report [:baseline :equal-weight :model :classifier :regression
+                                      :expanding :rolling])
         ;; YearMonth map keys pprint as unreadable #object forms; keep the EDN round-trippable
         report (-> report
                    (update :model-metrics strip-rank-ics)
@@ -237,4 +273,11 @@
   (get-in mreport [:equal-weight :overall])
   (:model-metrics mreport)
   (:promote? mreport)
-  (save-run! cfg mreport))
+  (save-run! cfg mreport)
+
+  ;; 5. Walk-forward window-mode A/B: the design's expanding window vs rolling
+  (def wfrep (wf-mode-comparison-report cfg membership ds sonia))
+  (get-in wfrep [:expanding :overall])
+  (get-in wfrep [:rolling :overall])
+  (:promote? wfrep)
+  (save-run! cfg wfrep))
