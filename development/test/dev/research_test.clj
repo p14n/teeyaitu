@@ -23,7 +23,8 @@
       {:month m :ticker tick :date (.atDay m 1)
        :ret-1m f1 :ret-3m-scaled f2 :ret-6m-scaled (- f1 f2)
        :mom-12-1-scaled (* 0.5 f1) :vol-60d f2 :dist-52w-high (* 0.3 f1)
-       :mom-12-1 f1 :vol-60d-raw 0.2 :fwd-ret-1m (- f1 (* 0.5 f2))}))))
+       :mom-12-1 f1 :vol-60d-raw 0.2 :fwd-ret-1m (- f1 (* 0.5 f2))
+       :label-1m (long (if (pos? (- f1 (* 0.5 f2))) 1 0))}))))
 
 (def small-cfg
   {:data  {:root "data"}
@@ -79,6 +80,60 @@
     (testing "the survivorship warning is carried"
       (is (= 1 (count (:warnings rep))))
       (is (clojure.string/includes? (first (:warnings rep)) "SURVIVORSHIP")))))
+
+(deftest classifier-scored-rows-and-report
+  (let [clf-cfg (-> small-cfg
+                    (assoc-in [:model :model-type] :xgboost/classification)
+                    (assoc-in [:model :target] :label-1m))
+        ds      (synth-panel 48 5)
+        scored  (r/model-scored-rows clf-cfg ds)]
+    (testing "the classifier's :score is the predicted probability of class 1"
+      (is (true? (every? #(<= 0.0 % 1.0) (keep :score (:rows scored)))))
+      (is (< 1 (count (distinct (keep :score (:rows scored)))))))
+    (testing "the three-way report works with classifier scores"
+      (let [rep (r/model-report clf-cfg fake-membership ds fake-sonia scored)]
+        (is (= #{:model :baseline :equal-weight}
+               (-> (select-keys rep [:model :baseline :equal-weight]) keys set)))
+        (is (contains? (dissoc (:model-metrics rep) :rank-ic-by-month) :mean-rank-ic))
+        (is (instance? Boolean (:promote? rep)))))))
+
+(deftest model-comparison-report-shape
+  (let [ds  (synth-panel 48 5)
+        rep (r/model-comparison-report small-cfg fake-membership ds fake-sonia)]
+    (testing "four strategies over identical months"
+      (is (= #{:classifier :regression :baseline :equal-weight}
+             (-> (select-keys rep [:classifier :regression :baseline :equal-weight]) keys set)))
+      (let [n (get-in rep [:baseline :overall :months])]
+        (is (pos? n))
+        (is (= n (get-in rep [:classifier :overall :months])
+               (get-in rep [:regression :overall :months])
+               (get-in rep [:equal-weight :overall :months])))))
+    (testing "rank IC for both variants, in each variant's metrics and vs the shared forward return"
+      (is (= #{:classifier :regression} (-> (select-keys (:model-metrics rep) [:classifier :regression]) keys set)))
+      (is (true? (every? #(contains? (dissoc % :rank-ic-by-month) :mean-rank-ic)
+                         (vals (:model-metrics rep)))))
+      (is (= #{:classifier :regression} (-> (select-keys (:rank-ic-fwd-ret rep) [:classifier :regression]) keys set))))
+    (testing "gate per variant and run record"
+      (is (= {:classifier true :regression true}
+             (update-vals (:promote? rep) boolean?)))
+      (is (pos? (:n-splits rep)))
+      (is (contains? (:run rep) :git-sha)))))
+
+(deftest save-run-strips-comparison-record
+  (let [rep  (r/model-comparison-report small-cfg fake-membership (synth-panel 48 5) fake-sonia)
+        tmp  (str "/tmp/qa-save-comparison-" (System/nanoTime))
+        path (r/save-run! (assoc-in small-cfg [:data :root] tmp) rep)
+        back (edn/read-string (slurp path))]
+    (testing "monthly series and per-month ICs are stripped, the rest round-trips"
+      (is (nil? (some :monthly [(get back :baseline) (get back :equal-weight)
+                                (get back :model) (get back :classifier) (get back :regression)])))
+      (is (true? (every? #(not (contains? % :rank-ic-by-month))
+                         (concat (vals (:model-metrics back)) (vals (:rank-ic-fwd-ret back)))))
+          "no YearMonth-keyed IC maps anywhere in the record")
+      (is (= (get-in rep [:classifier :overall :annual-return])
+             (get-in back [:classifier :overall :annual-return])))
+      (is (= (update-vals (:promote? rep) boolean)
+             (update-vals (:promote? back) boolean))))))
 
 (deftest save-run-strips-and-round-trips
   (let [rep    (r/model-report small-cfg fake-membership (synth-panel 48 5) fake-sonia)

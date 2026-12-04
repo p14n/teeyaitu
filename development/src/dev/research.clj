@@ -4,6 +4,7 @@
   (:require [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.pprint :as pp]
+            [clojure.set :as set]
             [clojure.string :as str]
             [tablecloth.api :as tc]
             [com.p14n.teeyaitu.backtest.interface :as backtest]
@@ -81,14 +82,16 @@
   "Runs the walk-forward XGBoost over the panel and joins the out-of-sample
   predictions back onto the feature rows as :score. Only the model's
   out-of-sample months are kept, so every strategy in the comparison is
-  simulated over identical months."
+  simulated over identical months. The variant comes from (:model cfg):
+  :model-type :xgboost/regression (score: predicted target) or
+  :xgboost/classification (score: predicted probability of class 1)."
   [cfg feature-ds]
-  (let [{:keys [target walk-forward xgb]} (:model cfg)
+  (let [{:keys [target model-type walk-forward xgb]} (:model cfg)
         splits (model/walk-forward (panel-months feature-ds) walk-forward)
         preds  (model/run-walk-forward feature-ds splits
                                        {:feature-cols features/model-feature-cols
                                         :target target
-                                        :xgb-opts xgb})
+                                        :xgb-opts (assoc xgb :model-type (or model-type :xgboost/regression))})
         score  (into {} (map (juxt (juxt :month :ticker) :prediction))
                      (tc/rows preds :as-maps))
         months (set (keep :month (tc/rows preds :as-maps)))]
@@ -97,6 +100,35 @@
                   (mapv #(assoc % :score (get score [(:month %) (:ticker %)]))))
      :splits splits
      :preds  preds}))
+
+(defn- scored-months
+  "Sorted months of the rows a model-scored-rows result kept."
+  [{:keys [rows]}]
+  (vec (sort (distinct (map :month rows)))))
+
+(defn- restrict-to-months
+  "Keeps only the rows whose month is in months (a set)."
+  [rows months]
+  (filterv #(months (:month %)) rows))
+
+(defn- variant-report
+  "compare-strategies over one variant's scored rows, with the shared
+  costs/SONIA/portfolio config and the survivorship warning."
+  [cfg membership sonia rows]
+  (backtest/compare-strategies
+   rows
+   (merge (:portfolio cfg)
+          {:score-col :score
+           :costs     (:costs cfg)
+           :sonia     sonia
+           :warnings [(universe/survivorship-warning membership)]})))
+
+(defn- metrics-vs-fwd-ret
+  "Rank metrics of a variant's scores against the realised 1m forward return,
+  so both variants' ranking quality is comparable in one record. The rows carry
+  :score and :fwd-ret-1m from the panel; metrics drops rows without either."
+  [rows]
+  (model/metrics (mapv #(assoc % :prediction (:score %)) rows) :fwd-ret-1m))
 
 (defn model-report
   "Three-way comparison over the model's out-of-sample months: XGBoost-scored
@@ -107,13 +139,7 @@
    (model-report cfg membership feature-ds sonia (model-scored-rows cfg feature-ds)))
   ([cfg membership feature-ds sonia {:keys [rows splits preds]}]
    (let [target  (get-in cfg [:model :target])
-         report  (backtest/compare-strategies
-                  rows
-                  (merge (:portfolio cfg)
-                         {:score-col :score
-                          :costs    (:costs cfg)
-                          :sonia    sonia
-                          :warnings [(universe/survivorship-warning membership)]}))
+         report  (variant-report cfg membership sonia rows)
          promote (backtest/promote? (get-in report [:model :overall])
                                     (get-in report [:baseline :overall])
                                     (get-in cfg [:gate :max-drawdown-multiple]))]
@@ -123,13 +149,59 @@
             :promote? promote
             :run (run-record membership)))))
 
+(defn model-comparison-report
+  "A/B: the design's classifier-first score (XGBoost :xgboost/classification on
+  :label-1m, scored by the predicted probability of class 1) vs the regression
+  variant (:model-type :xgboost/regression on the configured target), plus the
+  12-1 momentum baseline and equal weight, over the months both variants score
+  out-of-sample — identical months, costs, SONIA and portfolio config for all
+  four. Records each variant's rank IC (own target and vs :fwd-ret-1m) and the
+  promotion gate outcome per variant."
+  [cfg membership feature-ds sonia]
+  (let [reg-cfg (assoc-in cfg [:model :model-type] :xgboost/regression)
+        clf-cfg (-> cfg
+                    (assoc-in [:model :model-type] :xgboost/classification)
+                    (assoc-in [:model :target] :label-1m))
+        reg     (model-scored-rows reg-cfg feature-ds)
+        clf     (model-scored-rows clf-cfg feature-ds)
+        shared  (set/intersection (set (scored-months reg)) (set (scored-months clf)))
+        gate    (get-in cfg [:gate :max-drawdown-multiple])
+        reg-rep (variant-report cfg membership sonia (restrict-to-months (:rows reg) shared))
+        clf-rep (variant-report cfg membership sonia (restrict-to-months (:rows clf) shared))
+        baseline (get-in reg-rep [:baseline :overall])]
+    {:classifier     (:model clf-rep)
+     :regression     (:model reg-rep)
+     :baseline       (:baseline reg-rep)
+     :equal-weight   (:equal-weight reg-rep)
+     :model-metrics  {:classifier (model/metrics (:preds clf) :label-1m)
+                      :regression (model/metrics (:preds reg) (get-in cfg [:model :target]))}
+     :rank-ic-fwd-ret {:classifier (metrics-vs-fwd-ret (restrict-to-months (:rows clf) shared))
+                       :regression (metrics-vs-fwd-ret (restrict-to-months (:rows reg) shared))}
+     :promote?       {:classifier (backtest/promote? (get-in clf-rep [:model :overall]) baseline gate)
+                      :regression (backtest/promote? (get-in reg-rep [:model :overall]) baseline gate)}
+     :n-splits       (count (:splits reg))
+     :n-months       (count shared)
+     :run            (run-record membership)}))
+
+(defn- strip-rank-ics
+  "Recursively removes :rank-ic-by-month maps: their YearMonth keys pprint as
+  unreadable #object forms, which would break the EDN round-trip."
+  [x]
+  (if (map? x)
+    (into {} (comp (remove #(= :rank-ic-by-month (key %)))
+                   (map (fn [[k v]] [k (strip-rank-ics v)])))
+          x)
+    x))
+
 (defn save-run!
   "Writes a report (without the monthly series) under <root>/runs/ for reproducibility."
   [cfg report]
   (let [strip (fn [r k] (if (get r k) (update r k dissoc :monthly) r))
-        report (reduce strip report [:baseline :equal-weight :model])
+        report (reduce strip report [:baseline :equal-weight :model :classifier :regression])
         ;; YearMonth map keys pprint as unreadable #object forms; keep the EDN round-trippable
-        report (update-in report [:model-metrics] dissoc :rank-ic-by-month)
+        report (-> report
+                   (update :model-metrics strip-rank-ics)
+                   (update :rank-ic-fwd-ret strip-rank-ics))
         f (io/file (get-in cfg [:data :root]) "runs" (str (str/replace (get-in report [:run :at]) ":" "-") ".edn"))]
     (io/make-parents f)
     (spit f (with-out-str (pp/pprint report)))
