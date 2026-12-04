@@ -28,6 +28,19 @@ The model's mean rank IC is 0.0055 (essentially no cross-sectional signal; R2 -0
 
 Survivorship warning: the FTSE 100 membership list is as of 2025-12-07 and is not point-in-time, so all of these returns are overstated and must not be trusted as investable.
 
+## Classifier-first A/B (2026-12-04)
+
+The design (§Model training) prefers a classifier on `:label-1m` scored by the predicted probability of class 1. `dev.research/model-comparison-report` A/Bs that against the shipped regression over their shared 246 out-of-sample months (same splits, costs, SONIA, portfolio config). Run record: `data/runs/2026-12-04T19-48-30.464272419Z.edn`. Select either variant via `:model :model-type` in `config/defaults.edn` (`:xgboost/classification` needs a 0/1 `:label-*` target; scicloj.ml.xgboost's `:xgboost/classification` is multi:softprob, so the target column carries a class->index table and the score is the class-1 probability column).
+
+| Strategy (246 months, net of costs) | Annual return | Sharpe | Max drawdown | Monthly turnover | Rank IC vs fwd-ret-1m |
+| ----------------------------------- | ------------- | ------ | ------------ | ---------------- | --------------------- |
+| Classifier (P(class 1) score)        | 1.2%          | 0.18   | 28.4%        | 0.37             | 0.0055                |
+| Regression (fwd-ret-1m score)       | 1.5%          | 0.22   | 30.5%        | 0.32             | 0.0055                |
+| 12-1 momentum baseline              | 4.2%          | 0.53   | 28.9%        | 0.17             | —                     |
+| Equal weight                        | 3.8%          | 0.32   | 54.5%        | 0.03             | —                     |
+
+**Conclusion: the classifier-first recommendation does not beat the regression.** Their rank ICs against the realised forward return are identical to four decimal places (0.0055 both — essentially no cross-sectional signal); the classifier's higher turnover adds cost drag, so it nets slightly worse. Neither passes the promotion gate. The regression matches the 2026-12-01 run, confirming the comparison ran on the same footing.
+
 ## Pick up here
 
 1. Phase 3: `signals-lambda`, `training-lambda`, Step Functions workflows (design in the guide), IG price splicing.
