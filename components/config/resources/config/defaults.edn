@@ -30,7 +30,11 @@
              :horizon    1}           ; 3 => three staggered sleeves
 
  ;; Walk-forward XGBoost. Purge defaults to :label-horizon in model/walk-forward.
- :model     {:target       :fwd-ret-1m ; matches backtest/:return-col
+ ;; :model-type :xgboost/regression (predicted forward return as score) or
+ ;; :xgboost/classification (0/1 :label-* target, predicted probability of
+ ;; class 1 as score — the design's classifier-first variant).
+ :model     {:model-type  :xgboost/regression
+             :target      :fwd-ret-1m ; regression: matches backtest/:return-col
              :walk-forward {:train-months 60
                             :test-months  6
                             :label-horizon 1}

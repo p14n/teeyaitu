@@ -1,8 +1,11 @@
 (ns com.p14n.teeyaitu.model.train
-  "XGBoost regression over the monthly feature panel, trained per walk-forward
-  split via metamorph.ml. Option keys follow scicloj.ml.xgboost: boosting rounds
-  are :round (there is no :iterations option), plus :eta, :max-depth, :lambda,
-  :alpha, :subsample, :gamma, :min-child-weight, :early-stopping-round."
+  "XGBoost over the monthly feature panel, trained per walk-forward split via
+  metamorph.ml. Option keys follow scicloj.ml.xgboost: boosting rounds are
+  :round (there is no :iterations option), plus :eta, :max-depth, :lambda,
+  :alpha, :subsample, :gamma, :min-child-weight, :early-stopping-round.
+  :model-type selects the variant: :xgboost/regression (reg:squarederror, the
+  default) or :xgboost/classification on a 0/1 target, scored by the predicted
+  probability of class 1."
   (:require [scicloj.metamorph.core :as mm]
             [scicloj.metamorph.ml :as ml]
             [scicloj.ml.xgboost] ;; require for side effect: registers :xgboost/* model types
@@ -20,9 +23,31 @@
    :subsample 0.8
    :lambda 1.0})
 
+(def ^:private classification-model-type :xgboost/classification)
+
+(def ^:private binary-label-map
+  "scicloj.ml.xgboost's :xgboost/classification is multi:softprob and needs the
+  target column to carry a class->index lookup table (for :num-class at training
+  time); at prediction time metamorph.ml exposes one probability column per
+  class, named by class index. Classes here are the 0/1 :label-* values."
+  {:lookup-table {0.0 0, 1.0 1}})
+
+(defn- classification?
+  "True when the merged options select the classification variant."
+  [xgb-opts]
+  (= classification-model-type (:model-type (merge default-xgb-opts xgb-opts))))
+
+(defn- class-1-column
+  "Index of the P(class 1) probability column in a metamorph.ml classification
+  prediction: the class-1 entry of the fitted model's target lookup table, or
+  the canonical {0.0 0, 1.0 1} when the model map carries none."
+  [model]
+  (or (some #(get-in % [:lookup-table 1.0]) (vals (:target-categorical-maps model)))
+      1))
+
 (defn make-pipeline
   "metamorph pipeline that sets the inference target and trains/predicts an
-  XGBoost regression depending on :metamorph/mode."
+  XGBoost model depending on :metamorph/mode."
   [target xgb-opts]
   (mm/pipeline
    (ds-mm/set-inference-target target)
@@ -38,6 +63,16 @@
   (when-not (and (seq feature-cols) (keyword? target))
     (throw (ex-info "train: opts need :feature-cols (seq of columns) and :target (keyword)"
                     {:feature-cols feature-cols :target target}))))
+
+(defn- check-binary-target!
+  "The classification variant only knows how to score P(class 1) for a 0/1
+  target, so anything else is rejected before training rather than mis-trained."
+  [target panel-rows]
+  (doseq [r panel-rows
+          :when (some? (get r target))]
+    (when-not (contains? #{0 1 0.0 1.0} (get r target))
+      (throw (ex-info "train: classification needs a binary 0/1 target"
+                      {:target target :value (get r target)})))))
 
 (defn- complete?
   "True when every feature column holds a value for the row."
@@ -60,38 +95,54 @@
   :feature-cols :target :xgb-opts} -> {:keys :pipe-fn :ctx :model}, a fitted
   metamorph pipeline plus the underlying model map (for persistence and
   inference without the pipeline). Trains on the split's train-month rows that
-  have every feature and a non-nil target."
+  have every feature and a non-nil target. With :xgb-opts {:model-type
+  :xgboost/classification} the target must be a 0/1 label column."
   [panel {:keys [train-months]} {:keys [feature-cols target xgb-opts] :as opts}]
   (check-opts! opts)
   (let [train-set    (set train-months)
         fcols        (vec feature-cols)
-        train-rows   (->> (rows panel)
-                          (filter #(and (train-set (:month %))
-                                         (some? (get % target))
-                                         (complete? fcols %)))
+        panel-rows   (->> (rows panel) (filter #(train-set (:month %))))
+        _            (when (classification? xgb-opts) (check-binary-target! target panel-rows))
+        train-rows   (->> panel-rows
+                          (filter #(and (some? (get % target)) (complete? fcols %)))
                           (mapv #(assoc (zipmap fcols (map % fcols))
                                         target
                                         (double (get % target)))))]
     (when (empty? train-rows)
       (throw (ex-info "train: no complete rows in the split's train months"
                       {:train-months train-months :target target})))
-    (let [pipe (make-pipeline target xgb-opts)
-          ctx  (pipe {:metamorph/data (ds/->dataset train-rows)
-                      :metamorph/mode :fit})
-          m    (fitted-model ctx)]
+    (let [train-ds (if (classification? xgb-opts)
+                     ;; :xgboost/classification reads the class->index table off
+                     ;; the target column's metadata to set :num-class.
+                     (ds/update-column (ds/->dataset train-rows) target
+                                       #(vary-meta % assoc :categorical-map binary-label-map))
+                     (ds/->dataset train-rows))
+          pipe     (make-pipeline target xgb-opts)
+          ctx      (pipe {:metamorph/data train-ds :metamorph/mode :fit})
+          m        (fitted-model ctx)]
       (when (nil? m)
         (throw (ex-info "train: fitted context holds no metamorph.ml model" {})))
       {:pipe-fn pipe
        :ctx     ctx
        :model   m})))
 
+(defn- prediction-column
+  "The column of pred-ds holding the score: the target column for regression,
+  the P(class 1) probability column for :xgboost/classification."
+  [target model xgb-opts pred-ds]
+  (if (classification? xgb-opts)
+    (get pred-ds (class-1-column model))
+    (get pred-ds target)))
+
 (defn predict
   "panel + one walk-forward split {:test-months [...]} + fitted (from train) +
   opts {:keys :feature-cols :target} -> dataset of {:month :ticker
   :prediction <target>} for every test-month row with a complete feature set.
-  The target column carries the realised forward return (nil at the panel
-  edge), kept for downstream ranking and metrics."
-  [panel {:keys [test-months]} {:keys [pipe-fn ctx]} {:keys [feature-cols target] :as opts}]
+  The target column carries the realised forward return (regression) or 0/1
+  label (classification), nil at the panel edge, kept for downstream ranking
+  and metrics. :prediction is the model's score: the predicted target for
+  regression, the predicted probability of class 1 for classification."
+  [panel {:keys [test-months]} {:keys [pipe-fn ctx model]} {:keys [feature-cols target xgb-opts] :as opts}]
   (check-opts! opts)
   (let [test-set  (set test-months)
         fcols     (vec feature-cols)
@@ -111,7 +162,7 @@
                                        (double (or (get r target) 0.0))))
                               test-rows))
             pred-ds    (-> (mm/transform-pipe feature-ds pipe-fn ctx) :metamorph/data)
-            preds      (vec (get pred-ds target))]
+            preds      (vec (prediction-column target model xgb-opts pred-ds))]
         (ds/->dataset
          (mapv (fn [r p]
                  {:month (:month r)
@@ -126,7 +177,7 @@
   as predict, but runs metamorph.ml's predict directly on the model map, so no
   pipeline or dummy target column is needed. This is the inference path for
   models loaded back from disk."
-  [panel {:keys [test-months]} model {:keys [feature-cols target] :as opts}]
+  [panel {:keys [test-months]} model {:keys [feature-cols target xgb-opts] :as opts}]
   (check-opts! opts)
   (let [test-set  (set test-months)
         fcols     (vec feature-cols)
@@ -139,7 +190,8 @@
       ;; ml/predict selects (and orders) the model's own :feature-columns, so
       ;; the booster sees features in exactly the training order.
       (let [feature-ds (ds/->dataset (mapv #(zipmap fcols (map % fcols)) test-rows))
-            pred-col   (vec (get (ml/predict feature-ds model) target))]
+            pred-col   (vec (prediction-column target model xgb-opts
+                                               (ml/predict feature-ds model)))]
         (ds/->dataset
          (mapv (fn [r p]
                  {:month (:month r)
