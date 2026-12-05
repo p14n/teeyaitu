@@ -130,29 +130,32 @@
         tmp  (str "/tmp/qa-save-comparison-" (System/nanoTime))
         path (r/save-run! (assoc-in small-cfg [:data :root] tmp) rep)
         back (edn/read-string (slurp path))]
-    (testing "monthly series and per-month ICs are stripped, the rest round-trips"
+    (testing "monthly series are stripped and the per-month ICs keep string keys, so the rest round-trips"
       (is (nil? (some :monthly [(get back :baseline) (get back :equal-weight)
                                 (get back :model) (get back :classifier) (get back :regression)])))
-      (is (true? (every? #(not (contains? % :rank-ic-by-month))
-                         (concat (vals (:model-metrics back)) (vals (:rank-ic-fwd-ret back)))))
-          "no YearMonth-keyed IC maps anywhere in the record")
+      (is (true? (every? #(and (map? (:rank-ic-by-month %))
+                                (every? string? (keys (:rank-ic-by-month %))))
+                          (concat (vals (:model-metrics back)) (vals (:rank-ic-fwd-ret back)))))
+          "per-month IC maps survive everywhere with \"YYYY-MM\" keys")
       (is (= (get-in rep [:classifier :overall :annual-return])
-             (get-in back [:classifier :overall :annual-return])))
+              (get-in back [:classifier :overall :annual-return])))
       (is (= (update-vals (:promote? rep) boolean)
-             (update-vals (:promote? back) boolean))))))
+              (update-vals (:promote? back) boolean))))))
 
 (deftest save-run-strips-and-round-trips
   (let [rep    (r/model-report small-cfg fake-membership (synth-panel 48 5) fake-sonia)
         tmp    (str "/tmp/qa-save-run-" (System/nanoTime))
         path   (r/save-run! (assoc-in small-cfg [:data :root] tmp) rep)
         back   (edn/read-string (slurp path))]
-    (testing "monthly series and per-month ICs are stripped, the rest round-trips"
+    (testing "monthly series are stripped and the per-month ICs keep string keys, so the rest round-trips"
       (is (nil? (some :monthly [(get back :baseline) (get back :equal-weight) (get back :model)])))
-      (is (not (contains? (:model-metrics back) :rank-ic-by-month)))
-      (is (not (contains? (:model-metrics back) :quintile-spread-by-month))
-          "per-month spread maps are stripped like the IC maps")
+      (is (map? (:rank-ic-by-month (:model-metrics back))))
+      (is (true? (every? string? (keys (:rank-ic-by-month (:model-metrics back)))))
+          "per-month IC map survives with \"YYYY-MM\" keys")
+      (is (map? (:quintile-spread-by-month (:model-metrics back)))
+          "per-month spread maps survive like the IC maps")
       (is (number? (get-in back [:model-metrics :mean-quintile-spread]))
-          "the mean spread and hit rate survive in the run record")
+           "the mean spread and hit rate survive in the run record")
       (is (number? (get-in back [:model-metrics :hit-rate])))
       (is (map? (get-in back [:feature-importance :gain]))
           "the feature-importance report survives the round-trip")
@@ -222,12 +225,13 @@
         tmp  (str "/tmp/qa-save-wf-" (System/nanoTime))
         path (r/save-run! (assoc-in small-cfg [:data :root] tmp) rep)
         back (edn/read-string (slurp path))]
-    (testing "monthly series and per-month ICs are stripped, the rest round-trips"
+    (testing "monthly series are stripped and the per-month ICs keep string keys, so the rest round-trips"
       (is (nil? (some :monthly [(get back :expanding) (get back :rolling)
                                 (get back :baseline) (get back :equal-weight)])))
-      (is (true? (every? #(not (contains? % :rank-ic-by-month))
-                         (concat (vals (:model-metrics back)) (vals (:rank-ic-fwd-ret back)))))
-          "no YearMonth-keyed IC maps anywhere in the record")
+      (is (true? (every? #(and (map? (:rank-ic-by-month %))
+                                (every? string? (keys (:rank-ic-by-month %))))
+                          (concat (vals (:model-metrics back)) (vals (:rank-ic-fwd-ret back)))))
+          "per-month IC maps survive everywhere with \"YYYY-MM\" keys")
       (is (= (get-in rep [:expanding :overall :annual-return])
               (get-in back [:expanding :overall :annual-return])))
       (is (= (update-vals (:promote? rep) boolean)

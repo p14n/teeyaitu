@@ -41,3 +41,6 @@ projects/**/pom.xml
 .calva/repl.calva-repl
 
 **/*.*~
+# Local data: prices are reproducible from the Yahoo backfill; run records ARE committed
+data/prices/
+docs/
