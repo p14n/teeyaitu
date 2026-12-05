@@ -150,12 +150,13 @@
   ([cfg membership feature-ds sonia]
    (model-report cfg membership feature-ds sonia (model-scored-rows cfg feature-ds)))
   ([cfg membership feature-ds sonia {:keys [rows splits preds fitted]}]
-    (let [target  (get-in cfg [:model :target])
-          report  (variant-report cfg membership sonia rows)
-          promote (backtest/promote? (get-in report [:model :overall])
-                                     (get-in report [:baseline :overall])
-                                     (get-in cfg [:gate :max-drawdown-multiple]))]
-      (assoc report
+   (let [target  (get-in cfg [:model :target])
+         report  (variant-report cfg membership sonia rows)
+         promote (backtest/promote? (get-in report [:model :overall])
+                                    (get-in report [:baseline :overall])
+                                    (get-in cfg [:gate :max-drawdown-multiple]))]
+     (assoc report
+             :model-config (select-keys (:model cfg) [:model-type :target :walk-forward :xgb])
              :model-metrics (model/metrics preds target)
              :feature-importance (when fitted (model/feature-importance fitted))
              :n-splits (count splits)
@@ -231,15 +232,16 @@
      :n-months        (count shared)
      :run             (run-record membership)}))
 
-(defn- strip-rank-ics
-  "Recursively removes the per-month YearMonth-keyed maps (:rank-ic-by-month,
-  :quintile-spread-by-month): their keys pprint as unreadable #object forms,
-  which would break the EDN round-trip."
+(defn- edn-safe
+  "Recursively converts java.time.YearMonth map keys to their string form:
+  they pprint as unreadable #object forms, which would break the EDN
+  round-trip. The monthly rank-IC and quintile-spread series are therefore
+  kept in run records with \"YYYY-MM\" keys."
   [x]
   (if (map? x)
-    (into {} (comp (remove #(#{:rank-ic-by-month :quintile-spread-by-month} (key %)))
-                    (map (fn [[k v]] [k (strip-rank-ics v)])))
-           x)
+    (into {} (map (fn [[k v]] [(if (instance? java.time.YearMonth k) (str k) k)
+                                (edn-safe v)]))
+          x)
     x))
 
 (defn save-run!
@@ -248,10 +250,11 @@
   (let [strip (fn [r k] (if (get r k) (update r k dissoc :monthly) r))
         report (reduce strip report [:baseline :equal-weight :model :classifier :regression
                                       :expanding :rolling])
-        ;; YearMonth map keys pprint as unreadable #object forms; keep the EDN round-trippable
-        report (-> report
-                   (update :model-metrics strip-rank-ics)
-                   (update :rank-ic-fwd-ret strip-rank-ics))
+        ;; YearMonth map keys pprint as unreadable #object forms; keep the
+        ;; monthly rank-IC/quintile-spread series but stringify those keys
+        report (cond-> report
+                (:model-metrics report)  (update :model-metrics edn-safe)
+                (:rank-ic-fwd-ret report) (update :rank-ic-fwd-ret edn-safe))
         f (io/file (get-in cfg [:data :root]) "runs" (str (str/replace (get-in report [:run :at]) ":" "-") ".edn"))]
     (io/make-parents f)
     (spit f (with-out-str (pp/pprint report)))
