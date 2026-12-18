@@ -8,7 +8,8 @@
   entry+exit trade costs plus nightly funding on the entry weight; profit/loss
   and charges are fractions of portfolio NAV. High/low are the extremes of the
   month-end adjusted closes over the holding period (daily OHLC is not stored)."
-  (:require [clojure.string :as str]
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
             [tablecloth.api :as tc]
             [dev.research :as research]
             [com.p14n.teeyaitu.backtest.interface :as backtest]
@@ -89,8 +90,79 @@
      :charges (+ entry-cost exit-cost funding)
      :profit-loss (when (and w0 gross) (- (* w0 gross) (+ entry-cost exit-cost funding)))}))
 
-(defn -main [& _]
-  (let [cfg (config/load-config)
+(defn- trades-csv->maps
+  "Parses the generated trades.csv (simple unquoted fields) back into maps."
+  [path]
+  (let [[header & lines] (-> (slurp path) str/split-lines)
+        ks (mapv keyword (str/split header #","))]
+    (vec (keep #(when (not (str/blank? %))
+                  (let [vals (str/split % #",")]
+                    (when (= (count vals) (count ks))
+                      (zipmap ks vals))))
+                lines))))
+
+(defn- trade-json [r]
+  (let [num (fn [x] (when (and x (not (str/blank? x))) (Double/parseDouble x)))]
+    (-> r
+        (update :open_price num)
+        (update :close_price num)
+        (update :high num)
+        (update :low num)
+        (update :charges num)
+        (update :profit_loss num)
+        (select-keys [:ticket :strategy :ticker :open_date :close_date
+                      :open_price :close_price :high :low :charges :profit_loss]))))
+
+(defn write-explorer!
+  "Embeds the monthly closes and the existing trades.csv into the explorer
+  template, producing a single self-contained data/trades/explorer.html."
+  [cfg]
+  (let [prices (price-lookup cfg)
+        closes (->> prices
+                    (reduce (fn [acc [[t ^java.time.YearMonth m] {:keys [adj-close]}]]
+                              (update acc t (fnil conj []) [(str m) adj-close]))
+                            {})
+                    (map (fn [[t pts]] [t (vec (sort-by first pts))]))
+                    (into {}))
+        trades (mapv trade-json (trades-csv->maps "data/trades/trades.csv"))
+        ;; minimal JSON encoding: keys are keywords of simple names, strings are
+        ;; alphanumerics/dates, numbers are doubles
+        jstr (fn [s] (str \" s \"))
+        json (str "{\"closes\":{"
+                  (str/join "," (map (fn [[t pts]]
+                                       (str (jstr t) ":["
+                                            (str/join "," (map (fn [[m c]]
+                                                                 (str "[" (jstr m) "," c "]"))
+                                                               pts))
+                                            "]"))
+                                     closes))
+                  "},\"trades\":["
+                  (str/join "," (map (fn [t]
+                                       (str "{"
+                                            (str/join "," (map (fn [[k v]]
+                                                                 (str (jstr (name k)) ":"
+                                                                      (cond (nil? v) "null"
+                                                                            (string? v) (jstr v)
+                                                                            :else (str v))))
+                                                               t))
+                                            "}"))
+                                     trades))
+                  "]}")
+        template (slurp "tools/trade-explorer/template.html")
+        html (str/replace template "/*DATA*/null" json)
+        f (java.io.File. "data/trades/explorer.html")]
+    (.mkdirs (.getParentFile f))
+    (spit f html)
+    (println "wrote explorer with" (count trades) "trades and"
+             (count closes) "tickers to" (.getPath f))))
+
+(defn -main
+  ([arg] (if (= arg "--explorer")
+           (write-explorer! (config/load-config))
+           (throw (ex-info "Unknown argument" {:arg arg})))
+       (System/exit 0))
+  ([]
+   (let [cfg (config/load-config)
         membership (universe/load-membership)
         _ (println "building feature panel...")
         ds (research/feature-dataset cfg membership)
@@ -139,4 +211,4 @@
                                               r)))
                                  out))))
       (println "wrote" (count out) "trades to" (.getPath f)))
-    (System/exit 0)))
+    (System/exit 0))))

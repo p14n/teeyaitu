@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>teeyaitu trade explorer</title>
+<style>
+  :root { --fg:#222; --muted:#777; --line:#4682b4; --entry:#1a9850; --exit:#d73027; --band:rgba(26,152,80,.07); }
+  body { font-family: -apple-system, "Segoe UI", sans-serif; color: var(--fg); margin: 0; padding: 16px; background: #fafafa; }
+  h1 { font-size: 16px; margin: 0 0 12px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 10px; font-size: 13px; }
+  .controls label { display: inline-flex; align-items: center; gap: 4px; }
+  select, input[type=date], button { font: inherit; padding: 2px 6px; border: 1px solid #ccc; border-radius: 4px; background: #fff; }
+  button { cursor: pointer; }
+  button.active { background: #e8f0fe; border-color: #4682b4; }
+  .stats { font-size: 12px; color: var(--muted); margin: 6px 0 10px; min-height: 15px; }
+  .stats b { color: var(--fg); }
+  .chart { width: 100%; }
+  svg text { font-size: 11px; fill: var(--muted); }
+  .tick line, .grid line { stroke: #e4e4e4; }
+  .tooltip { position: fixed; pointer-events: none; background: rgba(20,20,20,.92); color: #fff;
+             font-size: 12px; padding: 6px 9px; border-radius: 4px; display: none; z-index: 10; line-height: 1.5; }
+  .legend { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .legend span { margin-right: 14px; }
+  .up { color: var(--entry); } .down { color: var(--exit); }
+</style>
+</head>
+<body>
+<h1>teeyaitu trade explorer</h1>
+<div class="controls">
+  <label>Ticker <select id="ticker"></select></label>
+  <label><input type="checkbox" class="strat" value="model" checked> model</label>
+  <label><input type="checkbox" class="strat" value="baseline" checked> 12-1 baseline</label>
+  <label><input type="checkbox" class="strat" value="equal-weight" checked> equal-weight</label>
+  <label><input type="checkbox" id="bands" checked> holding bands</label>
+  <span style="flex:1"></span>
+  <label>from <input type="date" id="from"></label>
+  <label>to <input type="date" id="to"></label>
+  <button data-preset="all">All</button>
+  <button data-preset="5y">5Y</button>
+  <button data-preset="2y">2Y</button>
+  <button data-preset="1y">1Y</button>
+</div>
+<div class="stats" id="stats"></div>
+<div class="chart"><svg id="svg"></svg></div>
+<div class="legend">
+  <span class="up">&#9650; entry (buy at month-end close)</span>
+  <span class="down">&#9660; exit (first month-end out of selection)</span>
+  <span>shaded band = holding period</span>
+</div>
+<div class="tooltip" id="tip"></div>
+<script>
+const DATA = /*DATA*/null;
+
+// --- helpers -----------------------------------------------------------------
+const $ = id => document.getElementById(id);
+const monthKey = d => d ? d.slice(0, 7) : null;                 // "2009-04-30" -> "2009-04"
+const mnum = m => parseInt(m.slice(0, 4)) * 12 + (parseInt(m.slice(5, 7)) - 1);
+const keyOf = n => Math.floor(n / 12) + "-" + String(n % 12 + 1).padStart(2, "0");
+const fmt = x => x == null ? "-" : x.toFixed(x < 1 ? 5 : 2);
+
+const closings = DATA.closes;                                    // {TICKER: [[month, close], ...]}
+const allTrades = DATA.trades;                                   // array of trade objects
+const tickers = Object.keys(closings).sort();
+
+// --- state --------------------------------------------------------------------
+let range = null;                                                // [mnumFrom, mnumTo]
+
+function tradesFor(ticker, strategies) {
+  return allTrades.filter(t => t.ticker === ticker && strategies.has(t.strategy));
+}
+
+function dataRange(ticker) {
+  const pts = closings[ticker] || [];
+  return pts.length ? [mnum(pts[0][0]), mnum(pts[pts.length - 1][0])] : [0, 1];
+}
+
+// --- scales -------------------------------------------------------------------
+let S = null;
+function scales(pts, trades) {
+  const m0 = range[0], m1 = Math.max(range[1], range[0] + 1);
+  let lo = Infinity, hi = -Infinity;
+  for (const [, c] of pts) { if (c < lo) lo = c; if (c > hi) hi = c; }
+  for (const t of trades) {
+    for (const p of [t.open_price, t.close_price, t.high, t.low]) {
+      if (p != null && p < lo) lo = p; if (p != null && p > hi) hi = p;
+    }
+  }
+  if (!isFinite(lo)) { lo = 0; hi = 1; }
+  const pad = (hi - lo) * 0.06 || 1;
+  const W = 1100, H = 460, L = 52, R = 14, T = 12, B = 26;
+  const x = m => L + (W - L - R) * (m - m0) / (m1 - m0);
+  const y = v => T + (H - T - B) * (1 - (v - (lo - pad)) / ((hi + pad) - (lo - pad)));
+  return { x, y, lo: lo - pad, hi: hi + pad, W, H, L, R, T, B, m0, m1 };
+}
+
+// --- drawing ------------------------------------------------------------------
+function draw() {
+  const svg = $("svg");
+  const ticker = $("ticker").value;
+  const strategies = new Set([...document.querySelectorAll(".strat:checked")].map(c => c.value));
+  const showBands = $("bands").checked;
+  const pts = (closings[ticker] || []).filter(p => mnum(p[0]) >= range[0] - 1 && mnum(p[0]) <= range[1] + 1);
+  const trades = tradesFor(ticker, strategies).filter(t =>
+    mnum(monthKey(t.open_date)) <= range[1] && mnum(monthKey(t.close_date)) >= range[0]);
+  S = scales(pts, trades);
+
+  let g = "";
+  // y grid + labels
+  const step = niceStep((S.hi - S.lo) / 6);
+  for (let v = Math.ceil(S.lo / step) * step; v <= S.hi; v += step) {
+    const yy = S.y(v).toFixed(1);
+    g += `<line class="grid" x1="${S.L}" x2="${S.W - S.R}" y1="${yy}" y2="${yy}"/>` +
+         `<text x="${S.L - 6}" y="${+yy + 4}" text-anchor="end">${fmt(v)}</text>`;
+  }
+  // x labels: yearly ticks
+  for (let m = Math.ceil(S.m0 / 12) * 12; m <= S.m1; m += 12) {
+    const xx = S.x(m).toFixed(1);
+    g += `<line class="tick" x1="${xx}" x2="${xx}" y1="${S.T}" y2="${S.H - S.B}"/>` +
+         `<text x="${xx}" y="${S.H - 8}" text-anchor="middle">${keyOf(m).slice(0, 4)}</text>`;
+  }
+  // price line
+  if (pts.length > 1) {
+    g += `<path fill="none" stroke="var(--line)" stroke-width="1.6" d="${
+      pts.map((p, i) => `${i ? "L" : "M"}${S.x(mnum(p[0])).toFixed(1)},${S.y(p[1]).toFixed(1)}`).join("")}"/>`;
+  }
+  // holding bands
+  if (showBands) {
+    for (const t of trades) {
+      const a = mnum(monthKey(t.open_date)), b = mnum(monthKey(t.close_date));
+      const x1 = S.x(a), x2 = Math.max(S.x(b), S.x(a) + 2);
+      g += `<rect class="band" x="${x1.toFixed(1)}" y="${S.T}" width="${(x2 - x1).toFixed(1)}" height="${S.H - S.T - S.B}" fill="var(--band)" stroke="none"/>`;
+    }
+  }
+  // markers: entries and exits
+  for (const t of trades) {
+    const om = mnum(monthKey(t.open_date)), cm = mnum(monthKey(t.close_date));
+    if (om >= S.m0 - 1 && om <= S.m1 + 1 && t.open_price != null) {
+      g += marker(t, "entry", om, t.open_price, S);
+    }
+    if (cm >= S.m0 - 1 && cm <= S.m1 + 1 && t.close_price != null) {
+      g += marker(t, "exit", cm, t.close_price, S);
+    }
+  }
+  svg.setAttribute("viewBox", `0 0 ${S.W} ${S.H}`);
+  svg.innerHTML = g;
+
+  // stats
+  const vis = trades.filter(t => mnum(monthKey(t.open_date)) >= range[0] && mnum(monthKey(t.open_date)) <= range[1]);
+  const pnl = vis.map(t => +t.profit_loss || 0);
+  const chg = vis.reduce((a, t) => a + (+t.charges || 0), 0);
+  const wins = pnl.filter(p => p > 0).length;
+  $("stats").innerHTML = vis.length
+    ? `<b>${ticker}</b>: <b>${vis.length}</b> trades opened in range &mdash; P/L <b class="${pnl.reduce((a,b)=>a+b,0)>=0?"up":"down"}">${(pnl.reduce((a,b)=>a+b,0)*100).toFixed(2)}%</b> of NAV, charges ${(chg*100).toFixed(2)}%, win rate ${(100*wins/vis.length).toFixed(0)}%`
+    : `<b>${ticker}</b>: no trades in range for the selected strategies`;
+
+  bindHover(pts, trades);
+}
+
+function marker(t, kind, m, price, S) {
+  const x = S.x(m).toFixed(1), y = S.y(price).toFixed(1);
+  const col = kind === "entry" ? "var(--entry)" : "var(--exit)";
+  const s = 5, dy = kind === "entry" ? 1 : -1;                 // entry: apex up; exit: apex down
+  return `<path class="mk" data-k="${kind}" data-t='${esc(JSON.stringify(t))}' d="M${x},${y} L${+x - s},${y + s * 1.6 * dy} L${+x + s},${y + s * 1.6 * dy} Z" fill="${col}" stroke="#fff" stroke-width=".5"/>`;
+}
+function esc(s) { return s.replace(/'/g, "&apos;"); }
+
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (raw <= m * p) return m * p;
+  return 10 * p;
+}
+
+// --- tooltips -----------------------------------------------------------------
+function bindHover(pts, trades) {
+  const tip = $("tip");
+  const show = html => { tip.innerHTML = html; tip.style.display = "block"; };
+  const move = e => {
+    tip.style.left = Math.min(e.clientX + 14, innerWidth - 240) + "px";
+    tip.style.top = (e.clientY + 14) + "px";
+  };
+  const hide = () => tip.style.display = "none";
+  document.querySelectorAll(".mk").forEach(el => {
+    el.addEventListener("mousemove", e => {
+      move(e);
+      const t = JSON.parse(el.dataset.t.replace(/&apos;/g, "'"));
+      const pl = +t.profit_loss;
+      show(`<b>${t.ticket}</b> ${t.strategy} ${t.ticker}<br>${el.dataset.k === "entry" ? "ENTRY" : "EXIT"} ${el.dataset.k === "entry" ? t.open_date : t.close_date} @ ${el.dataset.k === "entry" ? fmt(t.open_price) : fmt(t.close_price)}<br>` +
+           `${t.open_date} &rarr; ${t.close_date}<br>open ${fmt(t.open_price)} close ${fmt(t.close_price)}<br>` +
+           `hi ${fmt(t.high)} lo ${fmt(t.low)}<br>charges ${(+t.charges * 100).toFixed(3)}% | P/L <b style="color:${pl >= 0 ? "#7dcea0" : "#f1948a"}">${(pl * 100).toFixed(2)}%</b>`);
+    });
+    el.addEventListener("mouseleave", hide);
+  });
+  const svg = $("svg");
+  svg.addEventListener("mousemove", e => {
+    if (e.target.tagName === "path" && e.target.classList.contains("mk")) return;
+    const r = svg.getBoundingClientRect();
+    const px = (e.clientX - r.left) * (S.W / r.width);
+    if (!pts.length || px < S.L || px > S.W - S.R) return hide();
+    const m = S.m0 + (px - S.L) / (S.W - S.L - S.R) * (S.m1 - S.m0);
+    let best = pts[0], bd = Infinity;
+    for (const p of pts) { const d = Math.abs(mnum(p[0]) - m); if (d < bd) { bd = d; best = p; } }
+    move(e);
+    show(`${best[0]} &mdash; ${fmt(best[1])}`);
+  });
+  svg.addEventListener("mouseleave", hide);
+}
+
+// --- controls -----------------------------------------------------------------
+function setRange(a, b) { range = [a, b]; draw(); }
+function monthsAgo(n, limit) { return Math.max(limit, new Date().getFullYear() * 12 + new Date().getMonth() - n); }
+
+function init() {
+  const sel = $("ticker");
+  for (const t of tickers) { const o = document.createElement("option"); o.value = o.textContent = t; sel.appendChild(o); }
+  const initial = allTrades.length ? allTrades[0].ticker : tickers[0];
+  sel.value = initial;
+  const dr = dataRange(initial);
+  $("from").value = keyOf(dr[0]) + "-01";
+  $("to").value = keyOf(dr[1]) + "-28";
+  sel.addEventListener("change", () => {
+    const d = dataRange($("ticker").value);
+    $("from").value = keyOf(d[0]) + "-01"; $("to").value = keyOf(d[1]) + "-28";
+    setRange(...d);
+  });
+  document.querySelectorAll(".strat, #bands").forEach(el => el.addEventListener("change", draw));
+  const applyDates = () => {
+    const d = dataRange($("ticker").value);
+    const a = mnum(monthKey($("from").value) || keyOf(d[0]));
+    const b = mnum(monthKey($("to").value) || keyOf(d[1]));
+    setRange(Math.min(a, b), Math.max(a, b));
+  };
+  $("from").addEventListener("change", applyDates);
+  $("to").addEventListener("change", applyDates);
+  document.querySelectorAll("[data-preset]").forEach(btn => btn.addEventListener("click", () => {
+    const d = dataRange($("ticker").value);
+    if (btn.dataset.preset === "all") setRange(...d);
+    else setRange(monthsAgo({ "5y": 60, "2y": 24, "1y": 12 }[btn.dataset.preset], d[0]), d[1]);
+    $("from").value = keyOf(range[0]) + "-01"; $("to").value = keyOf(range[1]) + "-28";
+  }));
+  setRange(...dr);
+}
+init();
+</script>
+</body>
+</html>
